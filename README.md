@@ -28,8 +28,8 @@ self-managing, multi-agent system. Thirteen extensions, loaded from
 9. **web-search** — `web_search` / `web_fetch` backed by DeepSeek's Search & Fetch API or EXA.
 10. **question** — the agent asks the user a question (choices + free text) and waits for the answer.
 11. **pi-docs-section** — pi's `<docs>` system-prompt section only when the session works under a `.pi` path.
-12. **bgjobs** — long shell commands run in the background and call the agent back when they finish.
-13. **tool-permission** — replaces the built-in `tool_search`: loading a tool the agent does not have asks the user first.
+12. **tool-loadout** — at session start the user picks which tools are allowed; the choice is locked after the first turn, `/tools` changes it.
+13. **tool-permission** — replaces the built-in `tool_search`: loading a tool the agent does not have asks the user first, and calling a tool outside the selected list asks before it runs.
 
 Each extension auto-loads on pi start (or `/reload`); every tool below is
 available to the main agent, and subagents get the browser tools and the bash timeout too.
@@ -46,9 +46,6 @@ automatically:
   Do not sleep or poll for subagents; the harness wakes the agent when each finishes.
 - `subagent` (action `"interrupt"`) — steering is immediate: it kills the subagent's in-flight turn
   and restarts it with your message; keep working and get pinged when it finishes.
-- `bgjob_start` — run a long command in the background (build, test suite, dev server);
-  the tool returns immediately and the completion **auto-bubbles** as a real message with
-  the exit code and the tail of the output. Do not sleep or poll for a job.
 - **Idle timers** re-deliver anything that was missed (reloads, busy turns)
   at session start / turn end / every 30s — no notification is ever lost.
 - Busy-safe pushes: every notification passes `deliverAs: "steer"`, so it
@@ -282,7 +279,7 @@ omits the declarations of active `direct` tools from the model's request, and
 the `codemode` description lists every callable tool instead — so the model
 reaches `read`, `bash`, `edit`, and the rest only by writing scripts. The
 `model-only` tools stay declared: `codemode` itself, `tool_search` (see
-section 12 — discovery that loads tools the agent does not have, with the
+section 11 — discovery that loads tools the agent does not have, with the
 user's approval), and the `question` extension.
 
 **The system prompt says so.** The extension adds a `codemode` section to the
@@ -432,55 +429,7 @@ bring the docs section back. They now contribute structured parts instead:
 |---|---|
 | `agent-mode` | a `token_maxxing` section |
 
-## 11. bgjobs — background jobs that call back
-
-`bgjobs/` runs shell commands in the background and **calls the agent back**
-when they finish: the completion arrives as a real user message with the exit
-code and the tail of the output, so the agent never has to poll a long command.
-
-| Tool | Purpose |
-|---|---|
-| `bgjob_start { command, name?, cwd?, timeout? }` | Start a background job; returns immediately with a job id. The harness notifies the agent when it ends |
-| `bgjob_list {}` | The session's jobs: name, id, state, exit code, runtime (finished jobs are gone) |
-| `bgjob_output { job, lines? }` | The tail of a running job's log (stdout + stderr) |
-| `bgjob_kill { job }` | Stop a running job (its whole process group) |
-
-```text
-/bgjobs              # list all jobs
-/bgjobs results      # list the result logs of finished jobs
-/bgjobs show <job>   # show a job's output (a job name, or a result log path)
-/bgjobs kill <job>   # stop a running job
-/bgjobs kill-all     # stop every running job
-```
-
-Key behaviors:
-
-- **Never poll** — `bgjob_start` returns immediately; the completion callback
-  carries the exit code and the output tail. A missed callback (reload, busy
-  turn) is re-delivered by the idle timer, so no result is ever lost.
-- **Transient jobs, lasting results** — a job is not stored: right after the
-  completion callback is delivered, its record, exit file and wrapper script
-  are deleted. What *is* kept is the **result log**: the full output moves to
-  `<tmp>/pi-bgjobs/results/<name>--<id>.log` and the callback hands the agent
-  that path, so the whole log can still be read (`cat`, `grep`, `tail`) —
-  or through `bgjob_output <path>` — long after the job is gone. The store
-  lives in the temp directory, never in the agent's own state directory, and
-  result logs are dropped after 24 h.
-- **Jobs outlive pi** — each job runs in its own process group with stdout and
-  stderr redirected straight into its log file, so it keeps running (and keeps
-  logging) when pi quits. A later session **adopts** the jobs that are still
-  running and reports them when they end.
-- **Exit codes survive** — the job runs through a small wrapper script that
-  records the command's exit code in a file, so even a job that outlived its
-  pi process reports *how* it ended (the agent sees `failed (exit code 3)`).
-- **Session-scoped** — the job state lives in
-  `<tmp>/pi-bgjobs/<session>/`; one session never sees another's jobs. The
-  result logs are shared (their file name carries the job name and id), so a
-  later session can still read what an earlier one produced.
-- **Safety nets** — an optional `timeout` kills a job that never ends
-  (`timed out after 60s`), and `bgjob_kill` stops a whole process group.
-
-## 12. tool-permission — tool loading asks the user
+## 11. tool-permission — loading and calling ask the user
 
 `tool-permission.ts` registers a tool named `tool_search`, which **replaces
 pi's built-in** one (pi swaps a registered tool for the built-in of the same
@@ -499,6 +448,10 @@ now goes through the user:
   like any other tool change.
 - If the user declines, the result tells the agent not to retry and to find
   another way.
+- **Calling is gated too**: tools with `codemode` exposure stay callable from
+  scripts whether active or not, so a `tool_call` handler confirms calls to
+  tools outside the selected list (nested script calls included) in the TUI;
+  approving adds the tool to the session's list, declining blocks the call.
 - Outside the TUI (print/rpc, subagents) there is no one to ask, so matches
   load automatically — the built-in behavior.
 
@@ -518,7 +471,6 @@ now goes through the user:
 | `PI_SUBAGENT_TOOLS_SET` | Set by the parent when a subagent has an explicit tools list; skips default `codemode` activation in the child |
 | `PI_CACHE_RETENTION` | Prompt-cache retention for child processes: the harness sets `long` so a batch's shared prefix stays cached |
 | `PI_PROMPT_CACHE_KEY` | Prompt-cache key for child processes: the harness sets one key per main session so a batch shares a cache slot (needs the patch from section 7) |
-| `PI_BGJOBS_DIR` | Root directory for background-job state and result logs (default `<tmp>/pi-bgjobs`) |
 | `PI_PLAYWRIGHT_IMPORT` | Absolute path to a playwright entry file (override) |
 | `PI_BROWSER_DAEMON_FILE` | Absolute path to `browser-server.mjs` |
 | `PI_PLAYWRIGHT_GLOBAL_DIR` | Extra global node_modules dir to scan for playwright |
