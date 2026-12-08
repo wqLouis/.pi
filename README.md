@@ -79,7 +79,7 @@ There is **one tool**, `subagent`, dispatching on `action`:
 
 | Action | Purpose |
 |--------|---------|
-| `spawn { task?, name?, tasks?, prefillReads?, scope? }` | Spawn subagent(s): one background subagent, or pass `tasks: [{ task, name, scope? }]` for parallel subagents. Provide **exactly one** of `task`/`tasks`, and a unique `name` for every subagent. Model, thinking level, cwd, tools, and system prompt come from the user's configuration |
+| `spawn { task?, name?, tasks?, scope? }` | Spawn subagent(s): one background subagent, or pass `tasks: [{ task, name, scope? }]` for parallel subagents. Provide **exactly one** of `task`/`tasks`, and a unique `name` for every subagent. Model, thinking level, cwd, tools, and system prompt come from the user's configuration |
 | `interrupt { name, message }` | Steer a subagent now: kills its in-flight turn (or starts a fresh turn if idle) and immediately restarts it with the message (full context preserved) |
 | `scope { name, scope?, clear?, allowTmp? }` | Change a subagent's edit scope — **live**, even while it is running; `clear: true` restores unrestricted writes |
 | `list` | Running/finished subagents: name, model, usage, latest output |
@@ -107,23 +107,17 @@ Key behaviors:
   before the process goes down, so no error notification bubbles up to the main
   agent and the forgotten record does not come back from the dead.
 - **Per-task edit scope** — Every spawn can supply its own file or directory scope. The harness blocks `write` and `edit` calls outside the assigned scope, preventing parallel subagents from colliding.
-- **Cheaper children, better cache hits** — four things make a batch of
+- **Cheaper children, better cache hits** — three things make a batch of
   subagents cheaper and more cache-friendly:
   1. **A child gets no management tools.** A subagent cannot spawn subagents, so
-     the `subagent_*` tools are not registered inside a child: their
-     descriptions would only add characters to the child's system prompt.
+     the `subagent` tool is not registered inside a child: its
+     description would only add characters to the child's system prompt.
      The child keeps `subagent_message` (its bubble channel).
-  2. **Auto prefill.** The files the main agent just read are injected into the
-     child's first message (the `<shared-context-prefill>` block), so the child
-     does not spend tokens reading them again — and every child of the batch
-     gets the *same* prefix, which is what the provider cache keys on. Turn it
-     off with `/subagent config autoPrefill no`; name files explicitly with
-     `prefillReads` to override it.
-  3. **One cache key per batch.** Every child of a main session is started with
+  2. **One cache key per batch.** Every child of a main session is started with
      `PI_PROMPT_CACHE_KEY` (a key derived from the main session), so the
      provider routes them to the same cache slot instead of one slot per child.
      This needs the `PI_PROMPT_CACHE_KEY` patch from section 7.
-  4. **Long cache retention.** Children run with `PI_CACHE_RETENTION=long`, so
+  3. **Long cache retention.** Children run with `PI_CACHE_RETENTION=long`, so
      the shared prefix stays cached (24h on providers that support it) instead
      of expiring in minutes. Set `PI_CACHE_RETENTION` yourself to override.
 - **Session-scoped listing** — Subagent records and the `list` action are isolated to the current main session; one session cannot see another session's agents.
@@ -150,7 +144,7 @@ Key behaviors:
   channel is what makes graceful abort-and-continue possible; the child is shut
   down by closing stdin once a turn settles with no continuation queued.
 - **Thinking level is user-configured** — the spawn tool does not take a
-  model/thinking parameter; it only takes tasks (and prefill reads / scope).
+  model/thinking parameter; it only takes tasks (and scope).
   `/subagent config` sets the **thinking level** (`off` … `max`, passed to the
   child as `--thinking`); the panel lists only the levels the selected model
   supports (`getSupportedThinkingLevels` from `@earendil-works/pi-ai`).
@@ -180,10 +174,10 @@ Key behaviors:
   `/subagent config` with no arguments opens an interactive panel where every
   change **saves immediately** (no Ctrl+S): pi model picker (Tab toggles scoped
   models), thinking level for the selected model, a **Subagent tools** checklist,
-  `maxSubagents` (`0` disables spawning), `allowTmp`, `autoPrefill`,
+  `maxSubagents` (`0` disables spawning), `allowTmp`,
   `autoResume`, `maxAutoResumes`, plus the current cwd/scope. The same keys are
   settable non-interactively: `thinkingLevel`, `tools`, `maxSubagents`,
-  `autoPrefill`, `autoResume`, `maxAutoResumes`, `scope`, `allowTmp`.
+  `autoResume`, `maxAutoResumes`, `scope`, `allowTmp`.
   Subagents are spawned by the agent through the spawn tool, not from this
   command.
 - **Per-subagent tools** — `/subagent config` includes a **Subagent tools**

@@ -22,7 +22,6 @@ import {
 	setCurrentMainSessionFile,
 	subagentDir,
 } from "./state.ts";
-import { recordRead } from "./reads.ts";
 import { registerMainTools } from "./tools.ts";
 
 export default function (pi: ExtensionAPI) {
@@ -78,14 +77,6 @@ export default function (pi: ExtensionAPI) {
 		registerChildHooks(pi);
 	} else {
 		registerMainTools(pi);
-		// Remember what the main agent reads: those files are prefilled into the
-		// next child's first message (fewer reads in the child, one shared
-		// cached prefix for the whole batch).
-		pi.on("tool_call", (event, ctx) => {
-			if (event.toolName !== "read") return;
-			const file = (event.input as { path?: unknown }).path;
-			if (typeof file === "string" && file.trim()) recordRead(file, ctx.cwd);
-		});
 	}
 	registerSubagentCommand(pi);
 }

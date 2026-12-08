@@ -113,7 +113,7 @@ export async function spawnSubagentProcess(
 			env.PI_SUBAGENT_SCOPE = JSON.stringify(rec.scope);
 		}
 		if (rec.tools) env.PI_SUBAGENT_TOOLS_SET = "1";
-		// Cache: keep the shared prefix (system prompt + prefill) cached for a
+		// Cache: keep the shared prefix (system prompt) cached for a
 		// day, and route every child of this main session to the same cache key
 		// so the batch reuses one cached prefix instead of one per child.
 		env.PI_CACHE_RETENTION = env.PI_CACHE_RETENTION ?? "long";

@@ -58,12 +58,12 @@ function listAllRecords(): SubagentRecord[] {
 }
 
 const CONFIG_USAGE =
-	"Usage: /subagent config [maxSubagents <n|0> | autoResume yes|no | maxAutoResumes <n> | scope <path> | allowTmp yes|no | autoPrefill yes|no | thinkingLevel <level|default> | tools <names|all|reset>] — no args opens the settings panel. A limit of 0 disables spawning.";
+	"Usage: /subagent config [maxSubagents <n|0> | autoResume yes|no | maxAutoResumes <n> | scope <path> | allowTmp yes|no | thinkingLevel <level|default> | tools <names|all|reset>] — no args opens the settings panel. A limit of 0 disables spawning.";
 
 export function registerSubagentCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("subagent", {
 		description:
-			"Manage subagents: /subagent list | view [name] | result <name> | interrupt <name> <msg> | scope <name> <path|none> | forget <name> | model [provider/id] | config (agents delegate work via the subagent_spawn tool)",
+			"Manage subagents: /subagent list | view [name] | result <name> | interrupt <name> <msg> | scope <name> <path|none> | forget <name> | model [provider/id] | config (agents delegate work via the subagent tool)",
 		handler: async (args, ctx) => {
 			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
 			const first = parts[0];
@@ -124,22 +124,6 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 						: undefined;
 					saveConfig(cfg);
 					ctx.ui.notify(v ? `Default edit scope set to: ${v}` : "Default edit scope cleared (full access).", "info");
-					return;
-				}
-				if (key === "autoPrefill") {
-					const v = parts[2]?.toLowerCase();
-					if (v !== "yes" && v !== "no") {
-						ctx.ui.notify("Usage: /subagent config autoPrefill yes|no", "info");
-						return;
-					}
-					cfg.autoPrefill = v === "yes";
-					saveConfig(cfg);
-					ctx.ui.notify(
-						cfg.autoPrefill
-							? "Auto prefill on: the files you recently read are injected into a child's first message (fewer reads in the child, one shared cached prefix per batch)."
-							: "Auto prefill off: children only get the files named in prefillReads.",
-						"info",
-					);
 					return;
 				}
 				if (key === "allowTmp" || key === "autoResume") {

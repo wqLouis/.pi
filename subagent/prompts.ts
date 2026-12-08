@@ -1,56 +1,15 @@
 /**
- * Prompt construction for spawned subagents: shared context prefill, temp
- * system-prompt files, pi invocation lookup, and the completion/resume texts.
+ * Prompt construction for spawned subagents: temp system-prompt files, pi
+ * invocation lookup, and the completion/resume texts.
  */
 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { PREFILL_MAX_FILE_CHARS, PREFILL_MAX_TOTAL_CHARS } from "./constants.ts";
 import { recordLabel } from "./records.ts";
 import { sessionFileForRecord } from "./state.ts";
 import type { SubagentRecord } from "./types.ts";
-
-/**
- * Build a shared context-prefill block from file paths. The block is identical
- * for every subagent spawned by the same call, so their conversation prefixes
- * (system prompt + this block) match exactly and provider prompt caches hit
- * across the batch — the subagents don't each have to issue their own reads.
- */
-export function buildPrefillBlock(paths: string[] | undefined, cwd: string): string | undefined {
-	if (!paths || paths.length === 0) return undefined;
-	const parts: string[] = [];
-	let total = 0;
-	for (const p of paths) {
-		const abs = path.resolve(cwd, p);
-		let entry: string;
-		try {
-			const stat = fs.statSync(abs);
-			if (!stat.isFile()) throw new Error("not a regular file");
-			let content = fs.readFileSync(abs, "utf-8");
-			if (content.length > PREFILL_MAX_FILE_CHARS) {
-				content = content.slice(0, PREFILL_MAX_FILE_CHARS) + "\n… [truncated]";
-			}
-			entry = `<file path="${abs}">\n${content}\n</file>`;
-		} catch (error) {
-			entry = `<file path="${abs}">[could not be read: ${error instanceof Error ? error.message : String(error)}]</file>`;
-		}
-		if (total + entry.length > PREFILL_MAX_TOTAL_CHARS) {
-			parts.push(`<file path="${abs}">[skipped: prefill size limit reached]</file>`);
-			continue;
-		}
-		total += entry.length;
-		parts.push(entry);
-	}
-	return [
-		"<shared-context-prefill>",
-		"The files below were read once by the main agent before you were spawned and are injected here verbatim, identical for every subagent spawned in this batch. Treat them as current as of spawn time; re-read a file only if you need fresher content or it was truncated/skipped.",
-		"",
-		...parts,
-		"</shared-context-prefill>",
-	].join("\n");
-}
 
 /** Write the subagent's system prompt to a private temp file pi can append. */
 export async function writePromptToTempFile(prompt: string): Promise<{ dir: string; filePath: string }> {

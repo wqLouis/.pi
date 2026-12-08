@@ -26,10 +26,6 @@ export const FLUSH_INTERVAL_MS = 30_000;
 /** Rows visible at once in the subagent settings panel. */
 export const SETTINGS_MAX_VISIBLE = 10;
 
-/** Limits for the shared context-prefill block injected into spawned subagents. */
-export const PREFILL_MAX_FILE_CHARS = 100_000;
-export const PREFILL_MAX_TOTAL_CHARS = 400_000;
-
 export const DEFAULT_SUBAGENT_PROMPT = [
 	"You are a subagent working for a main agent. You run in an isolated context, so the main agent's conversation is not visible to you — only the task you receive and any follow-up instructions.",
 	"",

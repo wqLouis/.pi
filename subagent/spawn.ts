@@ -5,8 +5,6 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getMaxSubagents, loadConfig, resolveSpawnOptions } from "./config.ts";
-import { buildPrefillBlock } from "./prompts.ts";
-import { recentReads } from "./reads.ts";
 import {
 	countRunningSubagents,
 	existingNames,
@@ -23,30 +21,12 @@ import { errorDetails, poolDisabledMessage } from "./tool-messages.ts";
 import type { SubagentDetails, SubagentRecord, TaskAssignment } from "./types.ts";
 import { EMPTY_USAGE, firstLine } from "./usage.ts";
 
-/** Arguments accepted by the spawn tool. */
+/** Arguments accepted by the spawn action. */
 interface SpawnArgs {
 	task?: string;
 	name?: string;
 	tasks?: unknown;
-	prefillReads?: unknown;
 	scope?: string | string[];
-}
-
-/** A string list from an array or a JSON/CSV string (models sometimes stringify arguments). */
-function toStringArray(value: unknown): string[] | undefined {
-	let arr: unknown = value;
-	if (typeof arr === "string") {
-		const s = arr.trim();
-		if (!s) return undefined;
-		try {
-			arr = JSON.parse(s);
-		} catch {
-			arr = s.split(/[\n,]+/).map((x) => x.trim());
-		}
-	}
-	if (!Array.isArray(arr)) return undefined;
-	const out = arr.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
-	return out.length > 0 ? out : undefined;
 }
 
 /**
@@ -89,7 +69,6 @@ function toAssignments(value: unknown): TaskAssignment[] {
 export async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: ExtensionContext) {
 	const task = params.task?.trim();
 	const assignments = toAssignments(params.tasks);
-	const prefillReads: string[] = toStringArray(params.prefillReads) ?? [];
 
 	if (task && assignments.length > 0) {
 		return {
@@ -159,7 +138,6 @@ export async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: Ext
 
 		const cfg2 = loadConfig();
 		const allowTmp2 = cfg2.allowTmp ?? true;
-		const prefillBlock = buildPrefillBlock(prefillReads, opts2.cwd);
 		const lines: string[] = [];
 		const names: string[] = [];
 		const taken = existingNames();
@@ -183,8 +161,7 @@ export async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: Ext
 			};
 			saveRecord(record);
 			names.push(record.name);
-			const userText = prefillBlock ? `${prefillBlock}\n\n${assignment.task}` : assignment.task;
-			const bg = await startBackground(pi, ctx, record, userText);
+			const bg = await startBackground(pi, ctx, record, assignment.task);
 			if (!bg.started) {
 				record.status = "error";
 				record.lastError = bg.error;
@@ -254,13 +231,6 @@ export async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: Ext
 	const cfg = loadConfig();
 	const scope = normalizeScope(opts.cwd, params.scope ?? cfg.scope);
 	const allowTmp = cfg.allowTmp ?? true;
-	if (prefillReads.length === 0 && cfg.autoPrefill !== false) {
-		// The files the main agent just read are the ones the child needs
-		// most; prefilling them saves the child its own reads and gives
-		// every child of the batch the same cached prefix.
-		prefillReads.push(...recentReads(opts.cwd));
-	}
-	const prefillBlock = buildPrefillBlock(prefillReads, opts.cwd);
 
 	const record: SubagentRecord = {
 		id: newSubagentId(),
@@ -280,8 +250,7 @@ export async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: Ext
 	};
 	saveRecord(record);
 
-	const userText = prefillBlock ? `${prefillBlock}\n\n${task}` : task;
-	const bg = await startBackground(pi, ctx, record, userText);
+	const bg = await startBackground(pi, ctx, record, task);
 	if (!bg.started) {
 		record.status = "error";
 		saveRecord(record);

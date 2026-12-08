@@ -34,7 +34,6 @@ interface SubagentArgs {
 	name?: string;
 	task?: string;
 	tasks?: unknown;
-	prefillReads?: unknown;
 	scope?: string | string[];
 	message?: string;
 	clear?: boolean;
@@ -81,18 +80,6 @@ const SubagentParams = Type.Object({
 			Type.String({ description: "A JSON-encoded array of task objects (accepted for models that stringify array arguments)." }),
 		], { description: "spawn: one subagent per task, run in parallel." }),
 	),
-	prefillReads: Type.Optional(
-		Type.Union([
-			Type.Array(
-				Type.String({
-					description:
-						"File paths to read once now and inject verbatim into every spawned subagent's context (before the task), so subagents don't each issue their own reads. The identical prefix maximizes provider prompt-cache hits across parallel subagents.",
-				}),
-				{ minItems: 1 },
-			),
-			Type.String({ description: "A JSON-encoded array of file paths (accepted for models that stringify array arguments)." }),
-		], { description: "spawn: files prefilled into every child." }),
-	),
 	scope: Type.Optional(
 		ScopeUnion,
 	),
@@ -122,7 +109,6 @@ const SUBAGENT_DESCRIPTION =
 
 const SUBAGENT_GUIDELINES = [
 	"Spawn with action 'spawn': task + name for one subagent, or tasks (array of { task, name?, scope? }) to run independent subagents in parallel. Give every subagent a short unique name and, for parallel ones, a narrow edit scope so they cannot collide on the same files. The name is the handle the other actions use.",
-	"Pass prefillReads (file paths) when several subagents need the same files: they are read once and injected into every child, so the batch shares a cached prompt prefix.",
 	"Spawns are asynchronous: never sleep or poll. If you need a result to continue, end your turn with a short summary of what is in flight; the completion notification wakes you.",
 	"Steer a running subagent with action 'interrupt' (it continues with its full previous context; any in-flight turn is killed immediately). Inspect transcripts with action 'result'. When a subagent errors (you receive a subagent-error message or a failed result), resolve it by steering it to fix the error or by respawning — don't give up.",
 	"Use action 'scope' to widen or narrow a subagent's write scope after spawning — it takes effect immediately, even for a running subagent. Use clear: true to allow writes anywhere again.",
