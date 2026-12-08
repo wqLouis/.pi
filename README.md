@@ -101,7 +101,7 @@ Key behaviors:
   next step depends on a result, the agent is told to **end its turn** with a
   short summary of what is in flight: the completion message wakes it up and it
   continues from there. Sleeping or polling would only burn the main context.
-- **Forget is quiet** — the `forget` action (and `/subagent forget`) interrupts a
+- **Forget is quiet** — the `forget` action interrupts a
   running subagent first (its in-flight turn is aborted over the RPC channel)
   and deletes the files afterwards. The run is marked as intentionally stopped
   before the process goes down, so no error notification bubbles up to the main
@@ -169,17 +169,17 @@ Key behaviors:
 - **`/subagent` command + settings panel** — a management-only command: `list`,
   `view [name]` (live, markdown-rendered transcript overlay with scrolling,
   tool-call cards, follow mode, and Esc to close), `result <name>`,
-  `interrupt <name> <msg>`, `scope <name> <path|none>`, `forget <name>`,
-  `model [provider/id]` (pi's built-in model selector), and `config`.
+  `interrupt <name> <msg>`, `model [provider/id]` (pi's built-in model selector),
+  and `config`. Lifecycle operations (spawn/forget/scope) are agent-only, through
+  the subagent tool — the command deliberately cannot spawn, forget, or rescope
+  subagents.
   `/subagent config` with no arguments opens an interactive panel where every
   change **saves immediately** (no Ctrl+S): pi model picker (Tab toggles scoped
   models), thinking level for the selected model, a **Subagent tools** checklist,
-  `maxSubagents` (`0` disables spawning), `allowTmp`,
-  `autoResume`, `maxAutoResumes`, plus the current cwd/scope. The same keys are
-  settable non-interactively: `thinkingLevel`, `tools`, `maxSubagents`,
-  `autoResume`, `maxAutoResumes`, `scope`, `allowTmp`.
-  Subagents are spawned by the agent through the spawn tool, not from this
-  command.
+  `maxSubagents` (`0` disables spawning), `allowTmp`, `autoResume`, and
+  `maxAutoResumes`. The same keys are settable non-interactively: `thinkingLevel`,
+  `tools`, `maxSubagents`, `autoResume`, `maxAutoResumes`, `allowTmp`.
+  The working directory and default edit scope are edited in `subagent-config.json`.
 - **Per-subagent tools** — `/subagent config` includes a **Subagent tools**
   checklist (also `/subagent config tools read,bash,edit`, `tools all`, or
   `tools reset`). Core tools toggle one by one; an extension's tools are one

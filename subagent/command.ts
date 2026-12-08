@@ -1,6 +1,7 @@
 /**
- * The `/subagent` command: list/result/interrupt/scope/forget, model picking,
- * and the settings panel.
+ * The `/subagent` command: list/view/result/interrupt, model picking, and the
+ * settings panel. Lifecycle operations (spawn/forget/scope) are agent-only,
+ * via the subagent tool.
  */
 
 import * as fs from "node:fs";
@@ -15,9 +16,8 @@ import {
 	recordLabel,
 	saveRecord,
 } from "./records.ts";
-import { interruptRunning, running, startBackground, stopRunning } from "./runtime.ts";
-import { normalizeScope, writeScopeFile } from "./scope.ts";
-import { recordFile, scopeFile, sessionFileForRecord, subagentDir } from "./state.ts";
+import { interruptRunning, running, startBackground } from "./runtime.ts";
+import { subagentDir } from "./state.ts";
 import { showSubagentConfigUi } from "./ui/config-panel.ts";
 import { initialSubagentToolUnits, listSubagentToolUnits } from "./tool-options.ts";
 import { ToolUnitChecklist, toolsOfUnits } from "./tool-groups.ts";
@@ -58,12 +58,12 @@ function listAllRecords(): SubagentRecord[] {
 }
 
 const CONFIG_USAGE =
-	"Usage: /subagent config [maxSubagents <n|0> | autoResume yes|no | maxAutoResumes <n> | scope <path> | allowTmp yes|no | thinkingLevel <level|default> | tools <names|all|reset>] — no args opens the settings panel. A limit of 0 disables spawning.";
+	"Usage: /subagent config [maxSubagents <n|0> | autoResume yes|no | maxAutoResumes <n> | allowTmp yes|no | thinkingLevel <level|default> | tools <names|all|reset>] — no args opens the settings panel. A limit of 0 disables spawning.";
 
 export function registerSubagentCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("subagent", {
 		description:
-			"Manage subagents: /subagent list | view [name] | result <name> | interrupt <name> <msg> | scope <name> <path|none> | forget <name> | model [provider/id] | config (agents delegate work via the subagent tool)",
+			"Manage subagents: /subagent list | view [name] | result <name> | interrupt <name> <msg> | model [provider/id] | config (agents delegate work via the subagent tool)",
 		handler: async (args, ctx) => {
 			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
 			const first = parts[0];
@@ -113,17 +113,6 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 							: `${key} set to 0 — that subagent pool is disabled.`,
 						"info",
 					);
-					return;
-				}
-				if (key === "scope") {
-					const v = parts.slice(2).join(" ").trim();
-					cfg.scope = v
-						? v.includes(",")
-							? v.split(",").map((x) => x.trim()).filter(Boolean)
-							: v
-						: undefined;
-					saveConfig(cfg);
-					ctx.ui.notify(v ? `Default edit scope set to: ${v}` : "Default edit scope cleared (full access).", "info");
 					return;
 				}
 				if (key === "allowTmp" || key === "autoResume") {
@@ -244,20 +233,10 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 				return;
 			}
 
-			if (first === "result" || first === "forget") {
+			if (first === "result") {
 				const name = parts[1];
 				if (!name) {
-					ctx.ui.notify(`Usage: /subagent ${first} <name>`, "info");
-					return;
-				}
-				if (first === "result") {
-					const rec = findRecordByName(name);
-					if (!rec) {
-						ctx.ui.notify(`Unknown subagent "${name}".`, "error");
-						return;
-					}
-					const transcript = readTranscript(rec.id) || rec.lastOutput || "(no transcript available)";
-					ctx.ui.notify(transcript.slice(0, 600), "info");
+					ctx.ui.notify("Usage: /subagent result <name>", "info");
 					return;
 				}
 				const rec = findRecordByName(name);
@@ -265,42 +244,8 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 					ctx.ui.notify(`Unknown subagent "${name}".`, "error");
 					return;
 				}
-				// Interrupt first, delete afterwards: the subagent is stopped cleanly
-				// and no error notification bubbles up to the main agent.
-				await stopRunning(rec);
-				for (const file of [recordFile(rec.id), sessionFileForRecord(rec), scopeFile(rec.id)]) {
-					try {
-						fs.unlinkSync(file);
-					} catch {
-						// Already gone.
-					}
-				}
-				ctx.ui.notify(`Forgot subagent ${recordLabel(rec)}.`, "info");
-				return;
-			}
-
-			if (first === "scope") {
-				const name = parts[1];
-				const value = parts.slice(2).join(" ").trim();
-				if (!name) {
-					ctx.ui.notify("Usage: /subagent scope <name> <path[,path...]|none>", "info");
-					return;
-				}
-				const rec = findRecordByName(name);
-				if (!rec) {
-					ctx.ui.notify(`Unknown subagent "${name}".`, "error");
-					return;
-				}
-				if (!value || value === "none") {
-					rec.scope = undefined;
-				} else {
-					const scope = value.includes(",") ? value.split(",").map((x) => x.trim()).filter(Boolean) : value;
-					rec.scope = normalizeScope(rec.cwd, scope);
-				}
-				saveRecord(rec);
-				writeScopeFile(rec);
-				const scopeText = rec.scope && rec.scope.length > 0 ? rec.scope.join(", ") : "(none — unrestricted)";
-				ctx.ui.notify(`Edit scope for ${recordLabel(rec)}: ${scopeText}`, "info");
+				const transcript = readTranscript(rec.id) || rec.lastOutput || "(no transcript available)";
+				ctx.ui.notify(transcript.slice(0, 600), "info");
 				return;
 			}
 
@@ -348,7 +293,7 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 			}
 
 			ctx.ui.notify(
-				"Usage: /subagent list | view [name] | result <name> | interrupt <name> <msg> | scope <name> <path|none> | forget <name> | model [provider/id] | config",
+				"Usage: /subagent list | view [name] | result <name> | interrupt <name> <msg> | model [provider/id] | config",
 				"info",
 			);
 		},

@@ -213,19 +213,6 @@ export async function showSubagentConfigUi(pi: ExtensionAPI, ctx: ExtensionComma
 				currentValue: maxSubagentsValue(),
 			},
 			{
-				id: "cwd",
-				label: "Working directory",
-				description: "Where new subagents run (edit subagent-config.json to change).",
-				currentValue: draft.cwd ?? "(inherit — session cwd)",
-			},
-			{
-				id: "scope",
-				label: "Default edit scope",
-				description:
-					"Edit scope applied to spawned subagents (overridden by the spawn scope param). Set with /subagent config scope <path>.",
-				currentValue: Array.isArray(draft.scope) ? draft.scope.join(", ") : (draft.scope ?? "(none — full access)"),
-			},
-			{
 				id: "allowTmp",
 				label: "Allow temp writes",
 				description: "Whether subagents may write to the OS temp dir when scoped. Enter to toggle.",
