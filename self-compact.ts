@@ -17,6 +17,7 @@
  * back to pi's built-in compaction by returning undefined.
  */
 
+import * as fs from "node:fs";
 import { getCurrentTools, type Tool } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, type FileOperations } from "@earendil-works/pi-coding-agent";
@@ -54,7 +55,7 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.
 
-Output ONLY the summary — do not continue the work, do not ask questions, do not add commentary.`;
+Output ONLY the summary — do not continue the work, do not ask questions, do not call tools, do not add commentary.`;
 
 const UPDATE_INSTRUCTIONS = `The conversation above contains NEW messages to incorporate into the existing summary provided in <previous-summary> tags. Write the updated summary; it replaces the previous one.
 
@@ -95,7 +96,18 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.
 
-Output ONLY the updated summary — do not continue the work, do not ask questions, do not add commentary.`;
+Output ONLY the updated summary — do not continue the work, do not ask questions, do not call tools, do not add commentary.`;
+
+/** Dump the raw response on a fallback so the failure can be inspected. */
+function dumpResponse(note: string, response: unknown): string | undefined {
+	try {
+		const file = `/tmp/self-compact-fallback-${Date.now()}.json`;
+		fs.writeFileSync(file, JSON.stringify({ note, response }, null, 2), "utf-8", { mode: 0o600 });
+		return file;
+	} catch {
+		return undefined;
+	}
+}
 
 /** The <read-files>/<modified-files> block pi appends to summaries. */
 function fileBlock(fileOps: FileOperations): string {
@@ -165,6 +177,13 @@ export default function (pi: ExtensionAPI) {
 				// routes this to the same cache slot. Cache markers stay enabled
 				// (default retention) — that is what makes the prefix readable.
 				sessionId: ctx.sessionManager.getSessionId(),
+				// A replay must never replace the real conversation's
+				// server-side continuation state.
+				disableContinuation: true,
+				// The summary is text; a tool call here would be a failed
+				// compaction (tool_choice is a decode constraint, not prompt
+				// content, so the cached prefix is unaffected).
+				toolChoice: "none",
 			});
 		} catch (error) {
 			// Built-in compaction takes over.
@@ -172,14 +191,23 @@ export default function (pi: ExtensionAPI) {
 		}
 		// A length stop carries partial text and must not become a checkpoint.
 		if (response.stopReason === "error") return fallback(`provider error: ${response.errorMessage ?? "unknown"}`);
-		if (response.stopReason === "length") return fallback("summary hit the token cap");
+		if (response.stopReason === "length") {
+			const dump = dumpResponse("length stop", response);
+			return fallback(`summary hit the token cap${dump ? `; dumped to ${dump}` : ""}`);
+		}
 
 		const summary = response.content
 			.filter((block): block is { type: "text"; text: string } => block.type === "text")
 			.map((block) => block.text)
 			.join("\n")
 			.trim();
-		if (!summary) return fallback("empty summary");
+		if (!summary) {
+			const blocks = response.content.map((block) => block.type).join(",") || "(none)";
+			const dump = dumpResponse("empty summary", response);
+			return fallback(
+				`empty summary (stop=${response.stopReason}, blocks=[${blocks}])${dump ? `; dumped to ${dump}` : ""}`,
+			);
+		}
 
 		if (ctx.hasUI && response.usage) {
 			ctx.ui.notify(
