@@ -41,10 +41,10 @@ should never idle waiting on something while it can still be doing work.
 Everything that takes time is pushed to the background and reports back
 automatically:
 
-- `subagent_spawn` — delegate and move on; **every spawn is asynchronous** and the
+- `subagent` (action `"spawn"`) — delegate and move on; **every spawn is asynchronous** and the
   completion **auto-bubbles** as a real message with the subagent's full final response.
   Do not sleep or poll for subagents; the harness wakes the agent when each finishes.
-- `subagent_interrupt` — steering is immediate: it kills the subagent's in-flight turn
+- `subagent` (action `"interrupt"`) — steering is immediate: it kills the subagent's in-flight turn
   and restarts it with your message; keep working and get pinged when it finishes.
 - `bgjob_start` — run a long command in the background (build, test suite, dev server);
   the tool returns immediately and the completion **auto-bubbles** as a real message with
@@ -67,33 +67,41 @@ each owning a private pi session file. Every turn runs a one-shot pi process
 against that session, so steering truly continues its work with full history.
 
 The extension is a folder project (`subagent/`): `index.ts` (wiring), `tools.ts`
-(management tools), `spawn.ts` (the spawn tool), `tool-groups.ts` (loadout
+(the single `subagent` tool and its action handlers), `spawn.ts` (the spawn
+executor), `tool-groups.ts` (loadout
 units), `command.ts`, `runtime.ts` (process registry, notify, resume), `config.ts`
 + `constants.ts` + `types.ts`, `models.ts` (thinking levels), `records.ts` /
 `scope.ts` / `state.ts` (persistence + enforcement), `prompts.ts`, `usage.ts`,
 `child.ts` (in-subagent hooks), `backends/pi.ts` (process spawner), and `ui/`
 (settings panel, pickers).
 
+There is **one tool**, `subagent`, dispatching on `action`:
+
+| Action | Purpose |
+|--------|---------|
+| `spawn { task?, name?, tasks?, prefillReads?, scope? }` | Spawn subagent(s): one background subagent, or pass `tasks: [{ task, name, scope? }]` for parallel subagents. Provide **exactly one** of `task`/`tasks`, and a unique `name` for every subagent. Model, thinking level, cwd, tools, and system prompt come from the user's configuration |
+| `interrupt { name, message }` | Steer a subagent now: kills its in-flight turn (or starts a fresh turn if idle) and immediately restarts it with the message (full context preserved) |
+| `scope { name, scope?, clear?, allowTmp? }` | Change a subagent's edit scope — **live**, even while it is running; `clear: true` restores unrestricted writes |
+| `list` | Running/finished subagents: name, model, usage, latest output |
+| `result { name }` | Full transcript: task, steering messages, tool activity, outputs |
+| `forget { name }` | Interrupt a subagent, then delete it and its session (no error is reported back) |
+| `config` | Effective config: model, thinking level, system prompt, cwd, tools, limit + live usage |
+
+Inside subagents, a separate bubble tool stays:
+
 | Tool | Purpose |
 |------|---------|
-| `subagent_spawn { task?, name?, tasks?, prefillReads?, scope? }` | Spawn subagent(s): one background subagent, or pass `tasks: [{ task, name, scope? }]` for parallel subagents. Provide **exactly one** of `task`/`tasks`, and a unique `name` for every subagent. Model, thinking level, cwd, tools, and system prompt come from the user's configuration |
-| `subagent_interrupt { name, message }` | Steer a subagent now: kills its in-flight turn (or starts a fresh turn if idle) and immediately restarts it with the message (full context preserved) |
-| `subagent_scope { name, scope?, clear?, allowTmp? }` | Change a subagent's edit scope — **live**, even while it is running; `clear: true` restores unrestricted writes |
-| `subagent_list` | Running/finished subagents: name, model, usage, latest output |
-| `subagent_result { name }` | Full transcript: task, steering messages, tool activity, outputs |
-| `subagent_forget { name }` | Interrupt a subagent, then delete it and its session (no error is reported back) |
-| `subagent_config` | Effective config: model, thinking level, system prompt, cwd, tools, limit + live usage |
 | `subagent_message { message }` | Bubble-up tool (only inside subagents): send progress, findings, questions, or blockers to the main agent |
 
 Key behaviors:
 
-- **Never sleep for subagents** — `subagent_spawn` returns immediately and the
+- **Never sleep for subagents** — `spawn` returns immediately and the
   harness auto-bubbles the completion; the tool description and guidelines
   explicitly tell the agent not to sleep, poll, or wait for subagents. When the
   next step depends on a result, the agent is told to **end its turn** with a
   short summary of what is in flight: the completion message wakes it up and it
   continues from there. Sleeping or polling would only burn the main context.
-- **Forget is quiet** — `subagent_forget` (and `/subagent forget`) interrupts a
+- **Forget is quiet** — the `forget` action (and `/subagent forget`) interrupts a
   running subagent first (its in-flight turn is aborted over the RPC channel)
   and deletes the files afterwards. The run is marked as intentionally stopped
   before the process goes down, so no error notification bubbles up to the main
@@ -118,18 +126,18 @@ Key behaviors:
   4. **Long cache retention.** Children run with `PI_CACHE_RETENTION=long`, so
      the shared prefix stays cached (24h on providers that support it) instead
      of expiring in minutes. Set `PI_CACHE_RETENTION` yourself to override.
-- **Session-scoped listing** — Subagent records and `subagent_list` are isolated to the current main session; one session cannot see another session's agents.
+- **Session-scoped listing** — Subagent records and the `list` action are isolated to the current main session; one session cannot see another session's agents.
 - **Edit scope** — `scope` limits a subagent's writes to a directory or file
   list (reads stay unrestricted). Enforced *inside* the subagent process via a
   `tool_call` hook: `write`/`edit` targeting out-of-scope paths are blocked
   with a clear reason, so parallel subagents never collide.
 - **Live scope changes** — the scope is mirrored to a small side file (`<id>.scope`)
-  that the child re-reads before every `write`/`edit`. `subagent_scope` updates it,
+  that the child re-reads before every `write`/`edit`. The `scope` action updates it,
   so the main agent can widen or narrow a running subagent's scope **without a
   restart** (e.g. hand a collided subagent an extra shared file, then lock it back
   down). `clear: true` removes the scope and restores unrestricted writes.
 - **Interrupt & steer** — subagent processes run pi in **RPC mode**, so
-  `subagent_interrupt` issues pi's real `abort` command: the in-flight tool call
+  the `interrupt` action issues pi's real `abort` command: the in-flight tool call
   (including a running bash command) and streaming are cancelled, then the
   `[emergency] <message>` is submitted as the next prompt to the **same process**
   (full in-process context preserved; no restart). The run's normal completion
@@ -149,10 +157,10 @@ Key behaviors:
 - **Concurrency limit** — at most `maxSubagents` subagents (default 4) run at
   once. Configure with `/subagent config maxSubagents N`. A limit of **0
   disables spawning**: a spawn is refused.
-- **Limits visible to every agent** — `subagent_config` and `subagent_list`
+- **Limits visible to every agent** — the `config` and `list` actions
   report live usage vs the limit (`maxSubagents`); the spawn tool refuses to
   exceed it with a clear reason.
-- **Named subagents** — every spawn requires a short, unique `name` (single `name` or `tasks[].name`); it is the only handle used by users and agents, in listings, completion notifications, and `subagent_interrupt` / `subagent_result` / `subagent_forget` (exact name or unique prefix). The internal id is never shown and exists only for session-file management.
+- **Named subagents** — every spawn requires a short, unique `name` (single `name` or `tasks[].name`); it is the only handle used by users and agents, in listings, completion notifications, and the `interrupt` / `result` / `forget` actions (exact name or unique prefix). The internal id is never shown and exists only for session-file management.
 - **Bubble channel** — `subagent_message` inside a child is
   emitted as `{"type":"subagent_bubble",...}` JSON lines on the child's
   **stderr**. Pi takes over `process.stdout` in non-interactive modes (`json`,
@@ -183,7 +191,7 @@ Key behaviors:
   `tools reset`). Core tools toggle one by one; an extension's tools are one
   unit, so a child gets all of an extension's tools or none. The
   comma-separated list is stored as `tools` in `subagent-config.json`, passed to
-  children as `--tools`, and reported by `subagent_config`. Unset means the
+  children as `--tools`, and reported by the `config` action. Unset means the
   child inherits its normal default tools. Changes apply to newly spawned
   subagents.
 - **Session-based context + auto-resume** — each subagent's private pi session file is

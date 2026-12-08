@@ -1,10 +1,12 @@
 /**
- * Main-agent management tools: subagent_scope/interrupt/list/result/forget/config.
- * The two spawn tool registries live in spawn.ts.
+ * The subagent tool: one entry point for spawning and managing subagents.
+ *
+ * Dispatches on `action`: spawn | list | result | interrupt | scope |
+ * forget | config. The spawn executor lives in spawn.ts.
  */
 
 import * as fs from "node:fs";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { configFile, getMaxAutoResumes, getMaxSubagents, loadConfig } from "./config.ts";
 import { DEFAULT_SUBAGENT_PROMPT } from "./constants.ts";
@@ -17,368 +19,423 @@ import {
 	saveRecord,
 } from "./records.ts";
 import { interruptRunning, running, startBackground, stopRunning } from "./runtime.ts";
-import { registerSpawnTools } from "./spawn.ts";
+import { executeSpawn } from "./spawn.ts";
 import { normalizeScope, writeScopeFile } from "./scope.ts";
 import { recordFile, scopeFile, sessionFileForRecord, subagentDir } from "./state.ts";
 import { errorDetails, poolLimitText } from "./tool-messages.ts";
 import type { SubagentDetails, SubagentRecord } from "./types.ts";
 import { EMPTY_USAGE, firstLine, formatUsage } from "./usage.ts";
 
-const ScopeParams = Type.Object({
-	name: Type.String({ description: "Name returned by a subagent spawn tool" }),
-	scope: Type.Optional(
+type SubagentAction = "spawn" | "list" | "result" | "interrupt" | "scope" | "forget" | "config";
+
+/** Arguments accepted by the subagent tool. */
+interface SubagentArgs {
+	action: SubagentAction;
+	name?: string;
+	task?: string;
+	tasks?: unknown;
+	prefillReads?: unknown;
+	scope?: string | string[];
+	message?: string;
+	clear?: boolean;
+	allowTmp?: boolean;
+}
+
+const ScopeUnion = Type.Union([
+	Type.String({
+		description:
+			"A directory or file path (relative paths resolve against the subagent's cwd; reads are always unrestricted).",
+	}),
+	Type.Array(Type.String({ description: "A directory or file path." }), { minItems: 1 }),
+]);
+
+const SubagentParams = Type.Object({
+	action: Type.Union([
+		Type.Literal("spawn"),
+		Type.Literal("list"),
+		Type.Literal("result"),
+		Type.Literal("interrupt"),
+		Type.Literal("scope"),
+		Type.Literal("forget"),
+		Type.Literal("config"),
+	], { description: "Which operation to perform." }),
+	name: Type.Optional(
+		Type.String({
+			description:
+				"Subagent handle (exact name or unique prefix). For spawn: the new subagent's short, unique name. For result/interrupt/scope/forget: the target subagent.",
+		}),
+	),
+	task: Type.Optional(
+		Type.String({ description: "spawn: the task to delegate to the subagent (use tasks for multiple)." }),
+	),
+	tasks: Type.Optional(
 		Type.Union([
-			Type.String({
-				description: "Directory or file path the subagent may edit (relative paths resolve against the subagent's cwd).",
-			}),
-			Type.Array(Type.String({ description: "A directory or file path the subagent may edit." }), { minItems: 1 }),
-		]),
+			Type.Array(
+				Type.Object({
+					task: Type.String({ description: "The implementation task for this subagent.", minLength: 1 }),
+					name: Type.String({ description: "Short, unique, human-readable name for this subagent." }),
+					scope: Type.Optional(ScopeUnion),
+				}),
+				{ minItems: 1 },
+			),
+			Type.String({ description: "A JSON-encoded array of task objects (accepted for models that stringify array arguments)." }),
+		], { description: "spawn: one subagent per task, run in parallel." }),
 	),
-	clear: Type.Optional(Type.Boolean({ description: "Remove the edit scope entirely, restoring unrestricted writes." })),
+	prefillReads: Type.Optional(
+		Type.Union([
+			Type.Array(
+				Type.String({
+					description:
+						"File paths to read once now and inject verbatim into every spawned subagent's context (before the task), so subagents don't each issue their own reads. The identical prefix maximizes provider prompt-cache hits across parallel subagents.",
+				}),
+				{ minItems: 1 },
+			),
+			Type.String({ description: "A JSON-encoded array of file paths (accepted for models that stringify array arguments)." }),
+		], { description: "spawn: files prefilled into every child." }),
+	),
+	scope: Type.Optional(
+		ScopeUnion,
+	),
+	message: Type.Optional(
+		Type.String({ description: "interrupt: the urgent instruction to deliver immediately after interrupting the subagent." }),
+	),
+	clear: Type.Optional(
+		Type.Boolean({ description: "scope: remove the edit scope entirely, restoring unrestricted writes." }),
+	),
 	allowTmp: Type.Optional(
-		Type.Boolean({ description: "Whether writes to the system temp dir are allowed while a scope is set." }),
+		Type.Boolean({ description: "scope: whether writes to the system temp dir are allowed while a scope is set." }),
 	),
 });
 
-const InterruptParams = Type.Object({
-	name: Type.String({ description: "Name returned by a subagent spawn tool" }),
-	message: Type.String({ description: "The urgent instruction to deliver immediately after interrupting the subagent" }),
-});
+const SUBAGENT_DESCRIPTION =
+	"Spawn and manage background pi subagents, each in its own session. " +
+	"Actions: " +
+	"spawn — delegate work (pass task + name for one subagent, or tasks: [{ task, name, scope? }] for parallel ones; every spawn is asynchronous and the completion auto-bubbles; do NOT sleep or poll); " +
+	"list — status, model, usage and latest output of all subagents; " +
+	"result { name } — full transcript of one subagent; " +
+	"interrupt { name, message } — steer now: the in-flight turn is killed and the subagent resumes with your message and full context; " +
+	"scope { name, scope?|clear?|allowTmp? } — change a subagent's edit scope live (no restart needed); " +
+	"forget { name } — kill and delete a subagent and its session; " +
+	"config — effective configuration and current usage. " +
+	"Model, thinking level, cwd, and tools are user configuration (/subagent config) — the tool only chooses the tasks. " +
+	"Names are short, unique handles; exact name or unique prefix works.";
 
-const ListParams = Type.Object({});
+const SUBAGENT_GUIDELINES = [
+	"Spawn with action 'spawn': task + name for one subagent, or tasks (array of { task, name?, scope? }) to run independent subagents in parallel. Give every subagent a short unique name and, for parallel ones, a narrow edit scope so they cannot collide on the same files. The name is the handle the other actions use.",
+	"Pass prefillReads (file paths) when several subagents need the same files: they are read once and injected into every child, so the batch shares a cached prompt prefix.",
+	"Spawns are asynchronous: never sleep or poll. If you need a result to continue, end your turn with a short summary of what is in flight; the completion notification wakes you.",
+	"Steer a running subagent with action 'interrupt' (it continues with its full previous context; any in-flight turn is killed immediately). Inspect transcripts with action 'result'. When a subagent errors (you receive a subagent-error message or a failed result), resolve it by steering it to fix the error or by respawning — don't give up.",
+	"Use action 'scope' to widen or narrow a subagent's write scope after spawning — it takes effect immediately, even for a running subagent. Use clear: true to allow writes anywhere again.",
+];
 
-const ResultParams = Type.Object({
-	name: Type.String({ description: "Name returned by a subagent spawn tool" }),
-});
+function unknownName(name: string | undefined) {
+	return {
+		content: [
+			{
+				type: "text",
+				text: name
+					? `Unknown subagent "${name}". Spawn one first with action "spawn".`
+					: "name is required — pass the subagent's name (exact name or unique prefix).",
+			},
+		],
+		details: errorDetails(name ?? ""),
+		isError: true,
+	};
+}
 
-const ForgetParams = Type.Object({
-	name: Type.String({ description: "Name returned by a subagent spawn tool" }),
-});
+/** list — status, model, usage and latest output of every subagent record. */
+function listAction() {
+	const records: SubagentRecord[] = [];
+	try {
+		for (const file of fs.readdirSync(subagentDir())) {
+			if (!file.endsWith(".json")) continue;
+			const rec = loadRecord(file.slice(0, -5));
+			if (rec) records.push(rec);
+		}
+	} catch {
+		// No subagent dir yet.
+	}
+	records.sort((a, b) => b.createdAt - a.createdAt);
 
-const ConfigParams = Type.Object({});
+	const out: string[] = [];
+	const maxSubagents = getMaxSubagents();
+	out.push(`Running: ${countRunningSubagents()}/${poolLimitText(maxSubagents)} · total spawned: ${records.length}`);
+	if (records.length === 0) {
+		out.push("No subagents spawned yet. Use action \"spawn\" to delegate work.");
+	} else {
+		out.push(`${records.length} subagent(s):`);
+		for (const rec of records) {
+			const usage = formatUsage(rec.totalUsage, rec.model);
+			out.push(
+				`- ${recordLabel(rec)} [${rec.status}] · model: ${rec.model ?? "session"}${rec.thinkingLevel ? ` · thinking: ${rec.thinkingLevel}` : ""} · created: ${new Date(rec.createdAt).toLocaleString()}` +
+						(rec.pendingMessages?.length ? `\n  queued messages: ${rec.pendingMessages.length}` : "") +
+						`\n  last output: ${firstLine(rec.lastOutput).slice(0, 120) || "(none)"}` +
+						(usage ? `\n  usage: ${usage}` : ""),
+			);
+		}
+	}
+
+	return {
+		content: [{ type: "text" as const, text: out.join("\n") }],
+		details: {
+			subagents: records.map((rec) => ({
+				name: rec.name,
+				status: rec.status,
+				model: rec.model,
+				createdAt: rec.createdAt,
+				lastOutput: firstLine(rec.lastOutput),
+				usage: rec.totalUsage,
+			})),
+		},
+	};
+}
+
+/** result — full transcript of one subagent. */
+function resultAction(p: SubagentArgs) {
+	const record = p.name ? findRecordByName(p.name) : undefined;
+	if (!record) return unknownName(p.name);
+
+	const transcript = readTranscript(record.id) || record.lastOutput || "(no transcript available)";
+	const usage = formatUsage(record.totalUsage, record.model);
+	const text = `${transcript}${usage ? `\n\n[usage: ${usage}]` : ""}`;
+	return {
+		content: [{ type: "text" as const, text }],
+		details: {
+			name: record.name,
+			model: record.model,
+			output: record.lastOutput,
+			status: record.status,
+			usage: record.totalUsage,
+		} as SubagentDetails,
+	};
+}
+
+/** interrupt — steer a subagent immediately. */
+async function interruptAction(pi: ExtensionAPI, ctx: ExtensionContext, p: SubagentArgs) {
+	const message = p.message?.trim();
+	if (!message) {
+		return {
+			content: [{ type: "text" as const, text: "Error: message is required." }],
+			details: errorDetails(p.name ?? ""),
+			isError: true,
+		};
+	}
+	const record = p.name ? findRecordByName(p.name) : undefined;
+	if (!record) return unknownName(p.name);
+
+	const emergencyText = `[emergency] ${message}`;
+	const outcome = await interruptRunning(record, emergencyText);
+	record.donePushedAt = undefined;
+	saveRecord(record);
+
+	if (outcome !== "aborted") {
+		const started = await startBackground(pi, ctx, record, emergencyText);
+		if (!started.started) {
+			return {
+				content: [{ type: "text" as const, text: started.error ?? "Failed to start the subagent turn." }],
+				details: {
+					name: p.name,
+					model: record.model,
+					output: "",
+					status: "error",
+					usage: record.totalUsage,
+				} as SubagentDetails,
+				isError: true,
+			};
+		}
+	}
+	return {
+		content: [
+			{
+				type: "text" as const,
+				text:
+					outcome === "aborted"
+						? `Interrupted subagent ${recordLabel(record)} with pi's abort and pushed your message into the same session — the in-flight tool call/stream was aborted and it is now running your instruction with full prior context. The result will auto-bubble when it finishes.`
+						: outcome === "restarted"
+							? `Interrupted subagent ${recordLabel(record)} (hard process restart) and pushed your message immediately. The result will auto-bubble when it finishes.`
+							: `Subagent ${recordLabel(record)} was not running; pushed the message as a new turn. The result will auto-bubble when it finishes.`,
+			},
+		],
+		details: {
+			name: p.name,
+			model: record.model,
+			output: "",
+			status: "running",
+			usage: record.totalUsage,
+		} as SubagentDetails,
+	};
+}
+
+/** scope — change a subagent's edit scope, live. */
+function scopeAction(p: SubagentArgs) {
+	const record = p.name ? findRecordByName(p.name) : undefined;
+	if (!record) return unknownName(p.name);
+
+	const clear = p.clear === true;
+	const hasScope = p.scope !== undefined && p.scope !== null;
+	if (!clear && !hasScope && typeof p.allowTmp !== "boolean") {
+		return {
+			content: [
+				{
+					type: "text" as const,
+					text: `Nothing to change. Pass scope: "<path>" (or an array), clear: true, or allowTmp: true|false.`,
+				},
+			],
+			details: { name: record.name, output: "", status: record.status, usage: record.totalUsage } as SubagentDetails,
+			isError: true,
+		};
+	}
+	if (clear) {
+		record.scope = undefined;
+	} else if (hasScope) {
+		const normalized = normalizeScope(record.cwd, p.scope as string | string[]);
+		if (!normalized || normalized.length === 0) {
+			return {
+				content: [{ type: "text" as const, text: "Error: scope must contain at least one path." }],
+				details: { name: record.name, output: "", status: record.status, usage: record.totalUsage } as SubagentDetails,
+				isError: true,
+			};
+		}
+		record.scope = normalized;
+	}
+	if (typeof p.allowTmp === "boolean") record.allowTmp = p.allowTmp;
+	saveRecord(record);
+	writeScopeFile(record);
+	const scopeText = record.scope && record.scope.length > 0 ? record.scope.join(", ") : "(none — writes unrestricted)";
+	const live = record.status === "running" || running.has(record.id);
+	return {
+		content: [
+			{
+				type: "text" as const,
+				text:
+					`Edit scope for subagent ${recordLabel(record)} is now: ${scopeText}` +
+						(record.scope && record.scope.length > 0
+							? ` (temp writes ${record.allowTmp === false ? "blocked" : "allowed"})`
+							: "") +
+						(live
+							? `\nThe change is live: the running subagent re-reads its scope before every write/edit.`
+							: `\nIt applies to the subagent's next turn.`),
+			},
+		],
+		details: {
+			name: record.name,
+			model: record.model,
+			output: "",
+			status: record.status,
+			usage: record.totalUsage,
+		} as SubagentDetails,
+	};
+}
+
+/** forget — kill and delete a subagent and its session. */
+async function forgetAction(p: SubagentArgs) {
+	const record = p.name ? findRecordByName(p.name) : undefined;
+	if (!record) {
+		return {
+			content: [
+				{ type: "text" as const, text: p.name ? `Unknown subagent "${p.name}".` : "name is required — pass the subagent's name." },
+			],
+			details: errorDetails(p.name ?? ""),
+			isError: true,
+		};
+	}
+	// Interrupt first, delete afterwards: a running subagent is stopped
+	// cleanly (no error notification bubbling up to the main agent) and
+	// its files are removed once it is gone.
+	await stopRunning(record);
+	let removed = 0;
+	for (const file of [recordFile(record.id), sessionFileForRecord(record), scopeFile(record.id)]) {
+		try {
+			fs.unlinkSync(file);
+			removed++;
+		} catch {
+			// Already gone.
+		}
+	}
+	return {
+		content: [{ type: "text" as const, text: `Forgot subagent ${recordLabel(record)} (removed ${removed} file(s)).` }],
+		details: {
+			name: p.name,
+			output: "",
+			status: "idle",
+			usage: EMPTY_USAGE(),
+		} as SubagentDetails,
+	};
+}
+
+/** config — effective configuration and current usage. */
+function configAction(ctx: ExtensionContext) {
+	const cfg = loadConfig();
+	const sessionModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+	const runningCount = countRunningSubagents();
+	const maxSubagents = getMaxSubagents();
+	const out: string[] = [];
+	out.push(`Config file: ${configFile()}`);
+	out.push(`User-configured model: ${cfg.model ?? "(not set — inherits session model)"}`);
+	out.push(`Current session model: ${sessionModel ?? "(none)"}`);
+	out.push(`Effective model for new subagents: ${cfg.model ?? sessionModel ?? "(none)"}`);
+	out.push(`Thinking level: ${cfg.thinkingLevel ?? "(model default)"}`);
+	out.push(`Custom system prompt: ${cfg.systemPrompt ? `set (${cfg.systemPrompt.length} chars)` : `(default, ${DEFAULT_SUBAGENT_PROMPT.length} chars)`}`);
+	out.push(`Working directory: ${cfg.cwd ?? "(current directory)"}`);
+	out.push(`Tool allowlist: ${cfg.tools ?? "(all tools)"}`);
+	out.push(`Subagents running: ${runningCount}/${poolLimitText(maxSubagents)} (maxSubagents)`);
+	out.push(
+		`Default edit scope: ${cfg.scope ? (Array.isArray(cfg.scope) ? cfg.scope.join(", ") : cfg.scope) : "(none — full access)"}`,
+	);
+	out.push(`Allow temp writes: ${cfg.allowTmp === false ? "no" : "yes"}`);
+	out.push(`Auto-resume on session resume: ${cfg.autoResume === false ? "no" : "yes"} (limit ${getMaxAutoResumes()})`);
+	out.push("Set the model with `/subagent model <provider/id>`; open the panel with `/subagent config` to set the thinking level and limits.");
+	return {
+		content: [{ type: "text" as const, text: out.join("\n") }],
+		details: {
+			config: cfg,
+			sessionModel,
+			effectiveModel: cfg.model ?? sessionModel,
+			runningSubagents: runningCount,
+			maxSubagents,
+			defaultScope: cfg.scope,
+			allowTmp: cfg.allowTmp !== false,
+		},
+	};
+}
 
 export function registerMainTools(pi: ExtensionAPI): void {
-	registerSpawnTools(pi);
-
 	pi.registerTool({
-		name: "subagent_scope",
-		label: "Subagent Scope",
-		description:
-			"Change a spawned subagent's edit scope (the directories/files its write/edit calls may touch). Paths resolve against the subagent's cwd; reads are always unrestricted. The change is live: an already-running subagent re-reads its scope before every write/edit, so no restart is needed. Use clear: true to remove the scope and restore full write access.",
-		promptSnippet: "Change a subagent's edit scope",
-		promptGuidelines: [
-			"Use subagent_scope to widen or narrow a subagent's write scope after spawning — e.g. when parallel subagents need an extra shared file or one collided. It takes effect immediately, even for a running subagent.",
-			"Pass scope as a directory or file path (or an array) to set it, or clear: true to allow writes anywhere again.",
-		],
-		parameters: ScopeParams,
-		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
-			const record = findRecordByName(params.name);
-			if (!record) {
-				return {
-					content: [{ type: "text", text: `Unknown subagent "${params.name}". Spawn one first with a subagent spawn tool.` }],
-					details: errorDetails(params.name),
-					isError: true,
-				};
-			}
-			const clear = params.clear === true;
-			const hasScope = params.scope !== undefined && params.scope !== null;
-			if (!clear && !hasScope && typeof params.allowTmp !== "boolean") {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Nothing to change. Pass scope: "<path>" (or an array), clear: true, or allowTmp: true|false.`,
-						},
-					],
-					details: { name: record.name, output: "", status: record.status, usage: record.totalUsage } as SubagentDetails,
-					isError: true,
-				};
-			}
-			if (clear) {
-				record.scope = undefined;
-			} else if (hasScope) {
-				const normalized = normalizeScope(record.cwd, params.scope as string | string[]);
-				if (!normalized || normalized.length === 0) {
-					return {
-						content: [{ type: "text", text: "Error: scope must contain at least one path." }],
-						details: { name: record.name, output: "", status: record.status, usage: record.totalUsage } as SubagentDetails,
-						isError: true,
-					};
-				}
-				record.scope = normalized;
-			}
-			if (typeof params.allowTmp === "boolean") record.allowTmp = params.allowTmp;
-			saveRecord(record);
-			writeScopeFile(record);
-			const scopeText = record.scope && record.scope.length > 0 ? record.scope.join(", ") : "(none — writes unrestricted)";
-			const live = record.status === "running" || running.has(record.id);
-			return {
-				content: [
-					{
-						type: "text",
-						text:
-							`Edit scope for subagent ${recordLabel(record)} is now: ${scopeText}` +
-							(record.scope && record.scope.length > 0
-								? ` (temp writes ${record.allowTmp === false ? "blocked" : "allowed"})`
-								: "") +
-							(live
-								? `\nThe change is live: the running subagent re-reads its scope before every write/edit.`
-								: `\nIt applies to the subagent's next turn.`),
-					},
-				],
-				details: {
-					name: record.name,
-					model: record.model,
-					output: "",
-					status: record.status,
-					usage: record.totalUsage,
-				} as SubagentDetails,
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "subagent_interrupt",
-		label: "Subagent Interrupt",
-		description:
-			"Steer a spawned subagent by interrupting it right now and pushing a message to it immediately. If the subagent is running, its current turn is aborted (its process is killed, mid-tool if necessary), then it resumes from its full session context with your message as the next instruction — no waiting for the current turn to finish. If it is not running, your message starts a new background turn on its session. Use it to steer, redirect, ask for more detail, assign follow-up work, or fix an error.",
-		promptSnippet: "Interrupt and steer a subagent immediately",
-		promptGuidelines: [
-			"Use subagent_interrupt to steer a subagent: it continues with its full previous context, and any in-flight turn is killed immediately so your message takes effect now.",
-			"When a subagent errors (you receive a subagent-error message or a failed result), resolve it by steering it with subagent_interrupt (it resumes with full context) or respawning with a subagent spawn tool; use subagent_result to inspect the transcript first.",
-		],
-		parameters: InterruptParams,
+		name: "subagent",
+		label: "Subagent",
+		description: SUBAGENT_DESCRIPTION,
+		promptSnippet: "Spawn and manage background subagents (action: spawn/list/result/interrupt/scope/forget/config)",
+		promptGuidelines: SUBAGENT_GUIDELINES,
+		parameters: SubagentParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const message = params.message?.trim();
-			if (!message) {
-				return {
-					content: [{ type: "text", text: "Error: message is required." }],
-					details: errorDetails(params.name),
-					isError: true,
-				};
-			}
-			const record = findRecordByName(params.name);
-			if (!record) {
-				return {
-					content: [{ type: "text", text: `Unknown subagent "${params.name}". Spawn one first with a subagent spawn tool.` }],
-					details: errorDetails(params.name),
-					isError: true,
-				};
-			}
-			const emergencyText = `[emergency] ${message}`;
-			const outcome = await interruptRunning(record, emergencyText);
-			record.donePushedAt = undefined;
-			saveRecord(record);
-
-			if (outcome !== "aborted") {
-				const started = await startBackground(pi, ctx, record, emergencyText);
-				if (!started.started) {
+			const p = params as SubagentArgs;
+			switch (p.action) {
+				case "spawn":
+					return executeSpawn(pi, p, ctx);
+				case "list":
+					return listAction();
+				case "result":
+					return resultAction(p);
+				case "interrupt":
+					return interruptAction(pi, ctx, p);
+				case "scope":
+					return scopeAction(p);
+				case "forget":
+					return forgetAction(p);
+				case "config":
+					return configAction(ctx);
+				default:
 					return {
-						content: [{ type: "text", text: started.error ?? "Failed to start the subagent turn." }],
-						details: {
-							name: params.name,
-							model: record.model,
-							output: "",
-							status: "error",
-							usage: record.totalUsage,
-						} as SubagentDetails,
+						content: [
+							{
+								type: "text" as const,
+								text: `Unknown action "${String(p.action)}". Use one of: spawn, list, result, interrupt, scope, forget, config.`,
+							},
+						],
+						details: errorDetails(""),
 						isError: true,
 					};
-				}
 			}
-			return {
-				content: [
-					{
-						type: "text",
-						text:
-							outcome === "aborted"
-								? `Interrupted subagent ${recordLabel(record)} with pi's abort and pushed your message into the same session — the in-flight tool call/stream was aborted and it is now running your instruction with full prior context. The result will auto-bubble when it finishes.`
-								: outcome === "restarted"
-									? `Interrupted subagent ${recordLabel(record)} (hard process restart) and pushed your message immediately. The result will auto-bubble when it finishes.`
-									: `Subagent ${recordLabel(record)} was not running; pushed the message as a new turn. The result will auto-bubble when it finishes.`,
-					},
-				],
-				details: {
-					name: params.name,
-					model: record.model,
-					output: "",
-					status: "running",
-					usage: record.totalUsage,
-				} as SubagentDetails,
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "subagent_list",
-		label: "Subagent List",
-		description:
-			"List spawned subagents: name, id, status (running/idle/error), model, turn count, usage, and a preview of their latest output. Also shows the running count vs the limit.",
-		promptSnippet: "List spawned subagents and their status",
-		parameters: ListParams,
-		async execute(_toolCallId, _params, _signal, _onUpdate, _ctx) {
-			const records: SubagentRecord[] = [];
-			try {
-				for (const file of fs.readdirSync(subagentDir())) {
-					if (!file.endsWith(".json")) continue;
-					const rec = loadRecord(file.slice(0, -5));
-					if (rec) records.push(rec);
-				}
-			} catch {
-				// No subagent dir yet.
-			}
-			records.sort((a, b) => b.createdAt - a.createdAt);
-
-			const out: string[] = [];
-			const maxSubagents = getMaxSubagents();
-			out.push(
-				`Running: ${countRunningSubagents()}/${poolLimitText(maxSubagents)} · total spawned: ${records.length}`,
-			);
-			if (records.length === 0) {
-				out.push("No subagents spawned yet. Use a subagent spawn tool to delegate work.");
-			} else {
-				out.push(`${records.length} subagent(s):`);
-				for (const rec of records) {
-					const usage = formatUsage(rec.totalUsage, rec.model);
-					out.push(
-						`- ${recordLabel(rec)} [${rec.status}] · model: ${rec.model ?? "session"}${rec.thinkingLevel ? ` · thinking: ${rec.thinkingLevel}` : ""} · created: ${new Date(rec.createdAt).toLocaleString()}` +
-							(rec.pendingMessages?.length ? `\n  queued messages: ${rec.pendingMessages.length}` : "") +
-							`\n  last output: ${firstLine(rec.lastOutput).slice(0, 120) || "(none)"}` +
-							(usage ? `\n  usage: ${usage}` : ""),
-					);
-				}
-			}
-
-			return {
-				content: [{ type: "text", text: out.join("\n") }],
-				details: {
-					subagents: records.map((rec) => ({
-						name: rec.name,
-						status: rec.status,
-						model: rec.model,
-						createdAt: rec.createdAt,
-						lastOutput: firstLine(rec.lastOutput),
-						usage: rec.totalUsage,
-					})),
-				},
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "subagent_result",
-		label: "Subagent Result",
-		description:
-			"Read the full transcript of a spawned subagent (name from a subagent spawn tool), including its task, all steering messages, tool activity, and outputs.",
-		promptSnippet: "Read a subagent's full transcript",
-		parameters: ResultParams,
-		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
-			const record = findRecordByName(params.name);
-			if (!record) {
-				return {
-					content: [{ type: "text", text: `Unknown subagent "${params.name}". Spawn one with a subagent spawn tool.` }],
-					details: errorDetails(params.name),
-					isError: true,
-				};
-			}
-
-			const transcript = readTranscript(record.id) || record.lastOutput || "(no transcript available)";
-			const usage = formatUsage(record.totalUsage, record.model);
-			const text = `${transcript}${usage ? `\n\n[usage: ${usage}]` : ""}`;
-			return {
-				content: [{ type: "text", text }],
-				details: {
-					name: record.name,
-					model: record.model,
-					output: record.lastOutput,
-					status: record.status,
-					usage: record.totalUsage,
-				} as SubagentDetails,
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "subagent_forget",
-		label: "Subagent Forget",
-		description:
-			"Delete a spawned subagent and its private session (name from a subagent spawn tool). Kills it first if it is still running. Its work is gone; you can spawn a fresh one if needed.",
-		promptSnippet: "Delete a spawned subagent",
-		parameters: ForgetParams,
-		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
-			const record = findRecordByName(params.name);
-			if (!record) {
-				return {
-					content: [{ type: "text", text: `Unknown subagent "${params.name}".` }],
-					details: errorDetails(params.name),
-					isError: true,
-				};
-			}
-			// Interrupt first, delete afterwards: a running subagent is stopped
-			// cleanly (no error notification bubbling up to the main agent) and
-			// its files are removed once it is gone.
-			await stopRunning(record);
-			let removed = 0;
-			for (const file of [recordFile(record.id), sessionFileForRecord(record), scopeFile(record.id)]) {
-				try {
-					fs.unlinkSync(file);
-					removed++;
-				} catch {
-					// Already gone.
-				}
-			}
-			return {
-				content: [{ type: "text", text: `Forgot subagent ${recordLabel(record)} (removed ${removed} file(s)).` }],
-				details: {
-					name: params.name,
-					output: "",
-					status: "idle",
-					usage: EMPTY_USAGE(),
-				} as SubagentDetails,
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "subagent_config",
-		label: "Subagent Config",
-		description:
-			"Show the effective subagent configuration: the user-configured model/thinking level/system prompt/cwd/tools/limits (from ~/.pi/agent/subagent-config.json), the current session model fallback, and how many subagents are running right now vs the limit.",
-		promptSnippet: "Show subagent configuration and current usage",
-		parameters: ConfigParams,
-		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-			const cfg = loadConfig();
-			const sessionModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-			const running = countRunningSubagents();
-			const maxSubagents = getMaxSubagents();
-			const out: string[] = [];
-			out.push(`Config file: ${configFile()}`);
-			out.push(`User-configured model: ${cfg.model ?? "(not set — inherits session model)"}`);
-			out.push(`Current session model: ${sessionModel ?? "(none)"}`);
-			out.push(`Effective model for new subagents: ${cfg.model ?? sessionModel ?? "(none)"}`);
-			out.push(`Thinking level: ${cfg.thinkingLevel ?? "(model default)"}`);
-			out.push(`Custom system prompt: ${cfg.systemPrompt ? `set (${cfg.systemPrompt.length} chars)` : `(default, ${DEFAULT_SUBAGENT_PROMPT.length} chars)`}`);
-			out.push(`Working directory: ${cfg.cwd ?? "(current directory)"}`);
-			out.push(`Tool allowlist: ${cfg.tools ?? "(all tools)"}`);
-			out.push(`Subagents running: ${running}/${poolLimitText(maxSubagents)} (maxSubagents)`);
-			out.push(
-				`Default edit scope: ${cfg.scope ? (Array.isArray(cfg.scope) ? cfg.scope.join(", ") : cfg.scope) : "(none — full access)"}`,
-			);
-			out.push(`Allow temp writes: ${cfg.allowTmp === false ? "no" : "yes"}`);
-			out.push(`Auto-resume on session resume: ${cfg.autoResume === false ? "no" : "yes"} (limit ${getMaxAutoResumes()})`);
-			out.push("Set the model with `/subagent model <provider/id>`; open the panel with `/subagent config` to set the thinking level and limits.");
-			return {
-				content: [{ type: "text", text: out.join("\n") }],
-				details: {
-					config: cfg,
-					sessionModel,
-					effectiveModel: cfg.model ?? sessionModel,
-					runningSubagents: running,
-					maxSubagents,
-					defaultScope: cfg.scope,
-					allowTmp: cfg.allowTmp !== false,
-				},
-			};
 		},
 	});
 }

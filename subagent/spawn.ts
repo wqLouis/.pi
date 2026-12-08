@@ -1,9 +1,9 @@
 /**
- * The spawn tool: delegates work to background pi subagents, one per task.
+ * The spawn executor: delegates work to background pi subagents, one per task.
+ * Called by the subagent tool's "spawn" action (see tools.ts).
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { getMaxSubagents, loadConfig, resolveSpawnOptions } from "./config.ts";
 import { buildPrefillBlock } from "./prompts.ts";
 import { recentReads } from "./reads.ts";
@@ -31,62 +31,6 @@ interface SpawnArgs {
 	prefillReads?: unknown;
 	scope?: string | string[];
 }
-
-const SpawnParams = Type.Object({
-	task: Type.Optional(Type.String({ description: "The task to delegate to the subagent (use tasks for multiple)." })),
-	name: Type.Optional(
-		Type.String({
-			description:
-				"Short, unique, human-readable name for this subagent (required). Used as its handle in listings, notifications, and subagent_interrupt/result/forget.",
-		}),
-	),
-	tasks: Type.Optional(
-		Type.Union([
-			Type.Array(
-				Type.Object({
-					task: Type.String({ description: "The implementation task for this subagent.", minLength: 1 }),
-					name: Type.String({ description: "Short, unique, human-readable name for this subagent." }),
-					scope: Type.Optional(
-						Type.Union([
-							Type.String({ description: "Directory or file path this task agent may edit. Reads are unrestricted." }),
-							Type.Array(
-								Type.String({ description: "A directory or file path this task agent may edit. Reads are unrestricted." }),
-								{ minItems: 1 },
-							),
-						]),
-					),
-				}),
-				{ minItems: 1 },
-			),
-			Type.String({ description: "A JSON-encoded array of task objects (accepted for models that stringify array arguments)." }),
-		]),
-	),
-	prefillReads: Type.Optional(
-		Type.Union([
-			Type.Array(
-				Type.String({
-					description:
-						"File paths to read once now and inject verbatim into every spawned subagent's context (before the task), so subagents don't each issue their own reads. The identical prefix maximizes provider prompt-cache hits across parallel subagents.",
-				}),
-				{ minItems: 1 },
-			),
-			Type.String({ description: "A JSON-encoded array of file paths (accepted for models that stringify array arguments)." }),
-		]),
-	),
-	scope: Type.Optional(
-		Type.Union([
-			Type.String({
-				description:
-					"Restrict the subagent's edit scope: a directory path or a single file path (relative paths resolve against cwd). The subagent can read anything, but write/edit calls targeting files outside this scope are blocked — use this to keep parallel subagents from colliding on the same files.",
-			}),
-			Type.Array(
-				Type.String({
-					description: "A list of directory and/or file paths the subagent is allowed to edit. Reads are unrestricted.",
-				}),
-			),
-		]),
-	),
-});
 
 /** A string list from an array or a JSON/CSV string (models sometimes stringify arguments). */
 function toStringArray(value: unknown): string[] | undefined {
@@ -141,45 +85,8 @@ function toAssignments(value: unknown): TaskAssignment[] {
 	return out;
 }
 
-const SPAWN_TOOL = "subagent_spawn";
-
-function spawnDescription(): string {
-	return (
-		"Spawn subagent(s) to work in isolated contexts (their own sessions). " +
-		"Pass task + name for one background subagent, or tasks (array of { task, name, scope? }) to spawn one per task. " +
-		"Provide exactly one of task or tasks, and a name for every subagent (names must be unique). " +
-		"All spawns are asynchronous: the tool returns immediately. Do NOT sleep, poll, or wait — if you need a result to continue, end your turn with a short status summary; the harness notifies you as soon as each one completes and wakes you up. " +
-		"Model, thinking level, cwd, and tools are user configuration (/subagent config) — this tool only chooses the tasks."
-	);
-}
-
-function spawnGuidelines(): string[] {
-	return [
-		"Give every subagent a short unique name (name, or tasks[].name); it is the handle subagent_interrupt/subagent_result/subagent_forget use.",
-		"Pass tasks (array of { task, name?, scope? }) to run independent subagents in parallel. Give each a narrow edit scope so parallel agents cannot collide on the same files.",
-		"Pass prefillReads (file paths) when several subagents need the same files: they are read once and injected into every child, so the batch shares a cached prompt prefix.",
-		"Spawns are asynchronous: never sleep or poll. If you need a result to continue, end your turn with a short summary of what is in flight; the completion notification wakes you.",
-		"Steer a running subagent with subagent_interrupt (it restarts with your message, keeping its context) and change its scope live with subagent_scope. On error, steer it to fix or respawn — don't give up.",
-	];
-}
-
-/** Register the spawn tool. */
-export function registerSpawnTools(pi: ExtensionAPI): void {
-	pi.registerTool({
-		name: SPAWN_TOOL,
-		label: "Subagent Spawn",
-		namespace: { name: "subagent", description: "Spawn pi subagents" },
-		description: spawnDescription(),
-		promptSnippet: "Spawn isolated subagent(s) to delegate work to",
-		promptGuidelines: spawnGuidelines(),
-		parameters: SpawnParams,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			return executeSpawn(pi, params as SpawnArgs, ctx);
-		},
-	});
-}
-
-async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: ExtensionContext) {
+/** Spawn executor, called by the subagent tool's "spawn" action. */
+export async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: ExtensionContext) {
 	const task = params.task?.trim();
 	const assignments = toAssignments(params.tasks);
 	const prefillReads: string[] = toStringArray(params.prefillReads) ?? [];
@@ -296,7 +203,7 @@ async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: ExtensionC
 					text:
 						`Spawned ${assignments.length} subagent(s) in the background; each will notify you when it finishes.\n` +
 						lines.join("\n") +
-						`\nDo not wait or poll for them. If you need their results to continue, end your turn with a short summary of what is in flight; the harness notifies you when each finishes and wakes you up. Steer with subagent_interrupt, inspect with subagent_result, forget with subagent_forget.`,
+						`\nDo not wait or poll for them. If you need their results to continue, end your turn with a short summary of what is in flight; the harness notifies you when each finishes and wakes you up. Steer with action "interrupt", inspect with "result", forget with "forget".`,
 				},
 			],
 			details: {
@@ -336,7 +243,7 @@ async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: ExtensionC
 				{
 					type: "text",
 					text:
-						`Maximum concurrent subagents reached (${poolRunning}/${poolLimit} running). Wait for completion notifications or forget agents (subagent_forget) before spawning more. Raise maxSubagents in the settings (/subagent config maxSubagents N) if you need more.`,
+						`Maximum concurrent subagents reached (${poolRunning}/${poolLimit} running). Wait for completion notifications or forget agents (action "forget") before spawning more. Raise maxSubagents in the settings (/subagent config maxSubagents N) if you need more.`,
 				},
 			],
 			details: errorDetails(""),
@@ -397,7 +304,7 @@ async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: ExtensionC
 				text:
 					`Spawned subagent ${recordLabel(record)} in the background (model: ${record.model ?? "session model"}${record.thinkingLevel ? `, thinking: ${record.thinkingLevel}` : ""}).\n` +
 					(scope ? `Edit scope: ${scope.join(", ")} — writes outside are blocked.\n` : "") +
-					`You will be notified when it finishes. Do not sleep or poll for it. If you need its result to continue, end your turn with a short summary of what is in flight and what remains — the completion message wakes you up. Otherwise continue your own work; read its transcript with subagent_result or redirect it with subagent_interrupt.`,
+					`You will be notified when it finishes. Do not sleep or poll for it. If you need its result to continue, end your turn with a short summary of what is in flight and what remains — the completion message wakes you up. Otherwise continue your own work; read its transcript with action "result" or redirect it with "interrupt".`,
 			},
 		],
 		details: {

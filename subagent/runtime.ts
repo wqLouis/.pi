@@ -280,7 +280,7 @@ export async function startBackground(
 /**
  * Stop a running subagent without delivering a message.
  *
- * Used by `subagent_forget`: the subagent is interrupted first (its in-flight
+ * Used by the subagent tool's `forget` action: the subagent is interrupted first (its in-flight
  * turn is aborted over the RPC channel, so no tool call is left hanging) and
  * only then are its files removed. The record is marked as intentionally
  * stopped before the process goes down, so the completion handler neither

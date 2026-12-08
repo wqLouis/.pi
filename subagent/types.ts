@@ -112,7 +112,7 @@ export interface RunningEntry {
 	proc: import("node:child_process").ChildProcess;
 	done: Promise<RunResult>;
 	rec: SubagentRecord;
-	/** Set by subagent_interrupt so the completion handler skips finalize/notify on a killed run. */
+	/** Set by the subagent tool's "interrupt" action so the completion handler skips finalize/notify on a killed run. */
 	interrupted?: boolean;
 	/** RPC transport control channel, used to abort gracefully and continue in the same process. */
 	control?: RpcControl;

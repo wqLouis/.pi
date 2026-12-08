@@ -86,9 +86,9 @@ export function buildCompletionText(rec: SubagentRecord): string {
 			`[subagent ${recordLabel(rec)} error]\n\n` +
 			`Error: ${detail}\n\n` +
 			`Last output:\n${output}\n\n` +
-			`Resolve it with subagent_interrupt { name: "${recordLabel(rec)}", message: "<what to fix>" }, ` +
-			`or inspect the full transcript with subagent_result { name: "${recordLabel(rec)}" }. ` +
-			`Use subagent_forget { name: "${recordLabel(rec)}" } to discard it.`
+			`Resolve it with the subagent tool: { action: "interrupt", name: "${recordLabel(rec)}", message: "<what to fix>" }, ` +
+			`or inspect the full transcript with { action: "result", name: "${recordLabel(rec)}" }. ` +
+			`Use { action: "forget", name: "${recordLabel(rec)}" } to discard it.`
 		);
 	}
 	return `[subagent ${recordLabel(rec)} done]\n\n${output}`;

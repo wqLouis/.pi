@@ -26,7 +26,7 @@ export function registerChildHooks(pi: ExtensionAPI): void {
 	const tmpDir = os.tmpdir();
 
 	// Always registered inside a subagent so a scope added/changed later (via
-	// subagent_scope) takes effect live, even for a subagent spawned without one.
+	// the subagent tool's "scope" action) takes effect live, even for a subagent spawned without one.
 	pi.on("tool_call", (event) => {
 		if (event.toolName !== "write" && event.toolName !== "edit") return undefined;
 		const target = (event.input as { path?: string }).path;
