@@ -17,6 +17,7 @@
  * back to pi's built-in compaction by returning undefined.
  */
 
+import { getCurrentTools, type Tool } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, type FileOperations } from "@earendil-works/pi-coding-agent";
 
@@ -107,7 +108,24 @@ function fileBlock(fileOps: FileOperations): string {
 }
 
 export default function (pi: ExtensionAPI) {
+	// The tools the session's requests declare. The replay must carry the same
+	// declarations: serving backends render tools into the prompt before the
+	// conversation, so a tool-less replay diverges from the cached prefix and
+	// forces a full prefill.
+	let lastTools: Tool[] | undefined;
+	pi.on("context_with_system", (event) => {
+		try {
+			lastTools = getCurrentTools(event.messages as Parameters<typeof getCurrentTools>[0]);
+		} catch {
+			// Keep the previous capture.
+		}
+	});
+
 	pi.on("session_before_compact", async (event, ctx) => {
+		const fallback = (reason: string) => {
+			if (ctx.hasUI) ctx.ui.notify(`Self-compaction fell back to the built-in summarizer (${reason}).`, "warning");
+			return undefined;
+		};
 		const { preparation, customInstructions, signal } = event;
 		const toSummarize = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
 		const model = ctx.model;
@@ -133,9 +151,11 @@ export default function (pi: ExtensionAPI) {
 		// starts with one (a mid-conversation patch the projection kept), do not
 		// duplicate it.
 		const hasLeadingSystem = replay.length > 0 && replay[0].role === "system";
-		const context = hasLeadingSystem
-			? { messages: [...replay, instructionMessage] }
-			: { systemPrompt: ctx.getSystemPrompt() || undefined, messages: [...replay, instructionMessage] };
+		const context = {
+			...(hasLeadingSystem ? {} : { systemPrompt: ctx.getSystemPrompt() || undefined }),
+			messages: [...replay, instructionMessage],
+			...(lastTools && lastTools.length > 0 ? { tools: lastTools } : {}),
+		};
 
 		let response;
 		try {
@@ -146,18 +166,20 @@ export default function (pi: ExtensionAPI) {
 				// (default retention) — that is what makes the prefix readable.
 				sessionId: ctx.sessionManager.getSessionId(),
 			});
-		} catch {
-			return undefined; // Built-in compaction takes over.
+		} catch (error) {
+			// Built-in compaction takes over.
+			return fallback(error instanceof Error ? error.message : String(error));
 		}
 		// A length stop carries partial text and must not become a checkpoint.
-		if (response.stopReason === "error" || response.stopReason === "length") return undefined;
+		if (response.stopReason === "error") return fallback(`provider error: ${response.errorMessage ?? "unknown"}`);
+		if (response.stopReason === "length") return fallback("summary hit the token cap");
 
 		const summary = response.content
 			.filter((block): block is { type: "text"; text: string } => block.type === "text")
 			.map((block) => block.text)
 			.join("\n")
 			.trim();
-		if (!summary) return undefined;
+		if (!summary) return fallback("empty summary");
 
 		if (ctx.hasUI && response.usage) {
 			ctx.ui.notify(
