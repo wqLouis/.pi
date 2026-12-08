@@ -1,61 +1,16 @@
 /**
- * The `/subagent` command: list/view/result/interrupt, model picking, and the
- * settings panel. Lifecycle operations (spawn/forget/scope) are agent-only,
- * via the subagent tool.
+ * The `/subagent` command: opens the subagent view by default, or the settings
+ * panel with `/subagent config`. Lifecycle operations (spawn/forget/scope)
+ * are agent-only, via the subagent tool.
  */
 
-import * as fs from "node:fs";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { formatToolList, getMaxSubagents, loadConfig, parseToolList, saveConfig } from "./config.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { formatToolList, loadConfig, parseToolList, saveConfig } from "./config.ts";
 import { isThinkingLevel } from "./models.ts";
-import {
-	countRunningSubagents,
-	findRecordByName,
-	loadRecord,
-	readTranscript,
-	recordLabel,
-	saveRecord,
-} from "./records.ts";
-import { interruptRunning, running, startBackground } from "./runtime.ts";
-import { subagentDir } from "./state.ts";
 import { showSubagentConfigUi } from "./ui/config-panel.ts";
 import { initialSubagentToolUnits, listSubagentToolUnits } from "./tool-options.ts";
 import { ToolUnitChecklist, toolsOfUnits } from "./tool-groups.ts";
-import { showModelPicker } from "./ui/model-selector.ts";
 import { showSubagentView } from "./ui/subagent-view.ts";
-import type { SubagentRecord } from "./types.ts";
-import { firstLine } from "./usage.ts";
-
-function findExactModel(ctx: ExtensionCommandContext, arg: string): string | undefined {
-	const q = arg.trim().toLowerCase();
-	try {
-		for (const m of ctx.modelRegistry.getAll()) {
-			if (`${m.provider}/${m.id}`.toLowerCase() === q) return `${m.provider}/${m.id}`;
-		}
-	} catch {
-		// Registry unavailable: no exact match.
-	}
-	return undefined;
-}
-
-function sessionModelLabel(ctx: ExtensionCommandContext): string | undefined {
-	return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-}
-
-function listAllRecords(): SubagentRecord[] {
-	const records: SubagentRecord[] = [];
-	try {
-		for (const file of fs.readdirSync(subagentDir())) {
-			if (!file.endsWith(".json")) continue;
-			const rec = loadRecord(file.slice(0, -5));
-			if (rec) records.push(rec);
-		}
-	} catch {
-		// No subagent dir yet.
-	}
-	records.sort((a, b) => b.createdAt - a.createdAt);
-	return records;
-}
 
 const CONFIG_USAGE =
 	"Usage: /subagent config [maxSubagents <n|0> | autoResume yes|no | maxAutoResumes <n> | allowTmp yes|no | thinkingLevel <level|default> | tools <names|all|reset>] — no args opens the settings panel. A limit of 0 disables spawning.";
@@ -63,38 +18,10 @@ const CONFIG_USAGE =
 export function registerSubagentCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("subagent", {
 		description:
-			"Manage subagents: /subagent list | view [name] | result <name> | interrupt <name> <msg> | model [provider/id] | config (agents delegate work via the subagent tool)",
+			"Subagents: /subagent opens the live view (or /subagent <name>); /subagent config opens the settings panel. Agents delegate work via the subagent tool.",
 		handler: async (args, ctx) => {
 			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
 			const first = parts[0];
-
-			if (first === "model") {
-				const cfg = loadConfig();
-				const modelArg = parts[1];
-
-				const setModel = (label: string) => {
-					cfg.model = label;
-					saveConfig(cfg);
-					ctx.ui.notify(`Subagent model set to ${label}.`, "info");
-				};
-
-				if (modelArg) {
-					const exact = findExactModel(ctx, modelArg);
-					if (exact) {
-						setModel(exact);
-						return;
-					}
-					const picked = await showModelPicker(ctx, modelArg, cfg.model ?? sessionModelLabel(ctx));
-					if (picked) setModel(picked);
-					else ctx.ui.notify("Model selection cancelled.", "info");
-					return;
-				}
-
-				const picked = await showModelPicker(ctx, "", cfg.model ?? sessionModelLabel(ctx));
-				if (picked) setModel(picked);
-				else ctx.ui.notify("Model selection cancelled.", "info");
-				return;
-			}
 
 			if (first === "config") {
 				const cfg = loadConfig();
@@ -218,84 +145,9 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 				return;
 			}
 
-			if (first === "view") {
-				await showSubagentView(ctx, parts[1]);
-				return;
-			}
-
-			if (first === "list") {
-				const records = listAllRecords();
-				const lines = records.map(
-					(rec) =>
-						`${recordLabel(rec)} [${rec.status}] · ${rec.model ?? "session"} · ${firstLine(rec.lastOutput).slice(0, 80) || "(no output)"}`,
-				);
-				ctx.ui.notify(lines.length ? lines.join("\n") : "No subagents spawned yet.", "info");
-				return;
-			}
-
-			if (first === "result") {
-				const name = parts[1];
-				if (!name) {
-					ctx.ui.notify("Usage: /subagent result <name>", "info");
-					return;
-				}
-				const rec = findRecordByName(name);
-				if (!rec) {
-					ctx.ui.notify(`Unknown subagent "${name}".`, "error");
-					return;
-				}
-				const transcript = readTranscript(rec.id) || rec.lastOutput || "(no transcript available)";
-				ctx.ui.notify(transcript.slice(0, 600), "info");
-				return;
-			}
-
-			if (first === "interrupt") {
-				const name = parts[1];
-				const message = parts.slice(2).join(" ").trim();
-				if (!name || !message) {
-					ctx.ui.notify("Usage: /subagent interrupt <name> <message>", "info");
-					return;
-				}
-				const rec = findRecordByName(name);
-				if (!rec) {
-					ctx.ui.notify(`Unknown subagent "${name}".`, "error");
-					return;
-				}
-				const emergencyText = `[emergency] ${message}`;
-				const outcome = await interruptRunning(rec, emergencyText);
-				rec.donePushedAt = undefined;
-				saveRecord(rec);
-				if (outcome !== "aborted") {
-					const started = await startBackground(pi, ctx, rec, emergencyText);
-					if (!started.started) {
-						ctx.ui.notify(started.error ?? "Failed to start subagent.", "error");
-						return;
-					}
-				}
-				ctx.ui.notify(
-					outcome === "aborted"
-						? `Interrupted ${recordLabel(rec)} with pi's abort and pushed your message into the same session.`
-						: outcome === "restarted"
-							? `Interrupted ${recordLabel(rec)} (hard restart) and pushed your message immediately.`
-							: `Subagent ${recordLabel(rec)} was idle; pushed the message as a new turn.`,
-					"info",
-				);
-				return;
-			}
-
-			if (first === "status") {
-				const records = listAllRecords();
-				ctx.ui.notify(
-					`Running: ${countRunningSubagents()}/${getMaxSubagents()} · total: ${records.length}`,
-					"info",
-				);
-				return;
-			}
-
-			ctx.ui.notify(
-				"Usage: /subagent list | view [name] | result <name> | interrupt <name> <msg> | model [provider/id] | config",
-				"info",
-			);
+			// Everything else opens the view: no args shows the picker (or the most
+			// recent subagent), and a bare name opens that subagent directly.
+			await showSubagentView(ctx, !first || first === "view" ? parts[1] : first);
 		},
 	});
 }

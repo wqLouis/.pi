@@ -62,7 +62,7 @@ flow back to the top.
 
 ## 1. subagent — spawn, steer, scope
 
-One generic subagent type (model chosen by the user via `/subagent model`),
+One generic subagent type (model chosen by the user in the `/subagent config` panel),
 each owning a private pi session file. Every turn runs a one-shot pi process
 against that session, so steering truly continues its work with full history.
 
@@ -166,14 +166,12 @@ Key behaviors:
   (and triggers one even when idle). If a push was missed (e.g. extension
   reloaded mid-run), a flusher re-delivers it at session start / turn end /
   every 30s.
-- **`/subagent` command + settings panel** — a management-only command: `list`,
-  `view [name]` (live, markdown-rendered transcript overlay with scrolling,
-  tool-call cards, follow mode, and Esc to close), `result <name>`,
-  `interrupt <name> <msg>`, `model [provider/id]` (pi's built-in model selector),
-  and `config`. Lifecycle operations (spawn/forget/scope) are agent-only, through
-  the subagent tool — the command deliberately cannot spawn, forget, or rescope
-  subagents.
-  `/subagent config` with no arguments opens an interactive panel where every
+- **`/subagent` command + settings panel** — `/subagent` opens the live view
+  directly (`/subagent <name>` opens one subagent): markdown-rendered transcript
+  overlay with scrolling, tool-call cards, follow mode, and Esc to close.
+  Lifecycle operations (spawn/steer/forget/scope) are agent-only, through the
+  subagent tool — the command deliberately cannot spawn, steer, forget, or
+  rescope subagents. `/subagent config` opens an interactive panel where every
   change **saves immediately** (no Ctrl+S): pi model picker (Tab toggles scoped
   models), thinking level for the selected model, a **Subagent tools** checklist,
   `maxSubagents` (`0` disables spawning), `allowTmp`, `autoResume`, and

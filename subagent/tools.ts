@@ -370,7 +370,7 @@ function configAction(ctx: ExtensionContext) {
 	);
 	out.push(`Allow temp writes: ${cfg.allowTmp === false ? "no" : "yes"}`);
 	out.push(`Auto-resume on session resume: ${cfg.autoResume === false ? "no" : "yes"} (limit ${getMaxAutoResumes()})`);
-	out.push("Set the model with `/subagent model <provider/id>`; open the panel with `/subagent config` to set the thinking level and limits.");
+	out.push("Set the model, thinking level, and limits in the `/subagent config` panel.");
 	return {
 		content: [{ type: "text" as const, text: out.join("\n") }],
 		details: {
