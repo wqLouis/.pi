@@ -9,6 +9,12 @@
  *
  * Outside the TUI (print/rpc, subagents) there is no user to ask, so matches
  * load automatically — the same behavior as the built-in tool.
+ *
+ * Calls are gated too: tools with `codemode`/`deferred` exposure stay callable
+ * from codemode scripts whether active or not, so a tool outside the selected
+ * list can still be reached. A `tool_call` handler intercepts those (including
+ * nested calls from scripts) and asks for permission before they run; approving
+ * adds the tool to the session's list.
  */
 
 import type { ExtensionAPI, ToolInfo } from "@earendil-works/pi-coding-agent";
@@ -34,6 +40,33 @@ const scoreOf = (terms: string[], tool: ToolInfo): number => {
 const firstLine = (text: string | undefined): string => (text ?? "").split("\n")[0].trim();
 
 export default function (pi: ExtensionAPI) {
+	// Call-time gate: a tool outside the active set that codemode scripts can
+	// still reach asks for permission before it runs.
+	pi.on("tool_call", async (event, ctx) => {
+		// Outside the TUI there is no user to ask.
+		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+		const name = event.toolName;
+		// The harness layers are always part of the session.
+		if (name === "codemode" || name === "tool_search") return;
+		// On the selected list: free to call.
+		if (pi.getActiveTools().includes(name)) return;
+
+		const tool = pi.getAllTools().find((candidate) => candidate.name === name);
+		const approved = await ctx.ui.confirm(
+			"Tool permission",
+			`The agent wants to call "${name}", which is not in the selected tools.\n\n${firstLine(tool?.description)}\n\nAllow it?`,
+		);
+		if (!approved) {
+			return {
+				block: true,
+				reason: `The user declined to allow ${name} (not in the selected tools). Do not call it again; find another way or ask the user.`,
+			};
+		}
+		// Approved: add it to the session's tool list so the declaration and
+		// later calls include it, like a tool_search load.
+		pi.setActiveTools([...new Set([...pi.getActiveTools(), name])]);
+	});
+
 	// Same name as the built-in tool: this replaces it.
 	pi.registerTool({
 		name: "tool_search",
