@@ -24,13 +24,16 @@ const OWNER_CHECK_INTERVAL_MS = 4000;
 
 
 const sessions = new Map();
+/** In-flight chromium launches per session, so concurrent calls share one. */
+/** Per-session promise chains: one agent's getPage calls never interleave. */
+const chains = new Map();
 let pw = null;
 
 async function getPlaywright() {
 	if (pw) return pw;
 
 
-	const explicitImport = process.env.PI_PLAYWRIGHT_IMPORT;
+	const explicitImport = process.env.PI_BROWSER_IMPORT;
 	const specs = explicitImport ? [explicitImport] : ["playwright", "playwright-core"];
 	let lastErr;
 	for (const spec of specs) {
@@ -49,19 +52,35 @@ async function getPlaywright() {
 	throw lastErr ?? new Error("playwright not found");
 }
 
+/** Run fn after every earlier fn queued for this session (failures included). */
+function serialize(session, fn) {
+	const tail = chains.get(session) ?? Promise.resolve();
+	const next = tail.then(fn, fn);
+	chains.set(session, next.then(() => {}, () => {}));
+	return next;
+}
+
+/**
+ * One browser per agent session, never two: getPage calls for a session are
+ * serialized, so the first caller launches and the rest reuse it. Without
+ * this, two simultaneous requests for a fresh session would each spawn a
+ * chromium and orphan one.
+ */
 async function getPage(session) {
-	let s = sessions.get(session);
-	if (s && s.page && !s.page.isClosed()) return s.page;
-	if (!s || !s.browser || !s.browser.isConnected()) {
-		const module = await getPlaywright();
-		const browser = await module.chromium.launch({ headless: true });
-		const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-		s = { browser, context, page: null };
-		sessions.set(session, s);
-	}
-	if (!s.page || s.page.isClosed()) s.page = await s.context.newPage();
-	s.page.setDefaultTimeout(15000);
-	return s.page;
+	return serialize(session, async () => {
+		let s = sessions.get(session);
+		if (s && s.page && !s.page.isClosed()) return s.page;
+		if (!s || !s.browser || !s.browser.isConnected()) {
+			const module = await getPlaywright();
+			const browser = await module.chromium.launch({ headless: true });
+			const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+			s = { browser, context, page: null };
+			sessions.set(session, s);
+		}
+		if (!s.page || s.page.isClosed()) s.page = await s.context.newPage();
+		s.page.setDefaultTimeout(15000);
+		return s.page;
+	});
 }
 
 async function closeSession(session) {

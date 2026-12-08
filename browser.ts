@@ -41,7 +41,7 @@ const IS_SUBAGENT = Boolean(process.env.PI_SUBAGENT_ID);
 
 function resolvePlaywrightImport(): string | undefined {
 
-	const override = process.env.PI_PLAYWRIGHT_IMPORT;
+	const override = process.env.PI_BROWSER_IMPORT;
 	if (override && fs.existsSync(override)) return override;
 	const tryResolve = (spec: string) => {
 		try {
@@ -99,7 +99,7 @@ function globalNodeModulesDirs(): string[] {
 	dirs.add("/usr/local/lib/node_modules");
 	dirs.add("/usr/lib/node_modules");
 
-	if (process.env.PI_PLAYWRIGHT_GLOBAL_DIR) dirs.add(process.env.PI_PLAYWRIGHT_GLOBAL_DIR);
+	if (process.env.PI_BROWSER_GLOBAL_DIR) dirs.add(process.env.PI_BROWSER_GLOBAL_DIR);
 	return [...dirs];
 }
 
@@ -181,7 +181,7 @@ async function ensureDaemon(): Promise<{ base: string; token: string }> {
 		{
 		stdio: "ignore",
 		detached: true,
-			env: { ...process.env, PI_PLAYWRIGHT_IMPORT: resolvePlaywrightImport() ?? "" },
+			env: { ...process.env, PI_BROWSER_IMPORT: resolvePlaywrightImport() ?? "" },
 		},
 	);
 	child.unref();
@@ -296,7 +296,7 @@ async function showSetupPanel(ctx: ExtensionCommandContext, text: string, ok: bo
 		const border = new DynamicBorder((s: string) => theme.fg(ok ? "success" : "error", s));
 		const mdTheme = getMarkdownTheme();
 		container.addChild(border);
-		container.addChild(new Text(theme.fg(ok ? "success" : "error", theme.bold(ok ? "Playwright ready" : "Playwright setup failed")), 1, 0));
+		container.addChild(new Text(theme.fg(ok ? "success" : "error", theme.bold(ok ? "Browser ready" : "Browser setup failed")), 1, 0));
 		container.addChild(new Markdown(text, 1, 1, mdTheme));
 		container.addChild(new Text(theme.fg("dim", "Press Enter or Esc to close"), 1, 0));
 		container.addChild(border);
@@ -314,7 +314,7 @@ async function showSetupPanel(ctx: ExtensionCommandContext, text: string, ok: bo
 
 async function runPlaywrightSetup(ctx: ExtensionCommandContext, force: boolean) {
 	const status = (text: string) => {
-		if (ctx.hasUI) ctx.ui.setStatus("playwright-setup", text);
+		if (ctx.hasUI) ctx.ui.setStatus("browser-setup", text);
 	};
 	const log: string[] = [];
 	const push = (line: string) => {
@@ -322,8 +322,8 @@ async function runPlaywrightSetup(ctx: ExtensionCommandContext, force: boolean) 
 		if (log.length > 100) log.splice(0, log.length - 100);
 	};
 	const finish = async (ok: boolean, text: string) => {
-		if (ctx.hasUI) ctx.ui.setStatus("playwright-setup", "");
-		ctx.ui.notify(ok ? "Playwright is ready." : "Playwright setup failed — see details.", ok ? "info" : "error");
+		if (ctx.hasUI) ctx.ui.setStatus("browser-setup", "");
+		ctx.ui.notify(ok ? "Browser is ready." : "Browser setup failed — see details.", ok ? "info" : "error");
 		await showSetupPanel(ctx, text, ok);
 	};
 
@@ -334,7 +334,7 @@ async function runPlaywrightSetup(ctx: ExtensionCommandContext, force: boolean) 
 			true,
 			"playwright + chromium are already installed and ready to use.\n\n" +
 				"Use the browser_* tools (browser_open, browser_click, browser_type, browser_content, browser_eval, browser_screenshot, browser_status, browser_close).\n\n" +
-				"Run `/playwright-setup force` to reinstall anyway.",
+				"Run `/browser-setup force` to reinstall anyway.",
 		);
 		return;
 	}
@@ -368,7 +368,7 @@ async function runPlaywrightSetup(ctx: ExtensionCommandContext, force: boolean) 
 		entry = resolvePlaywrightImport();
 	}
 	if (!entry) {
-		await finish(false, "playwright is installed but could not be resolved by the extension. Try `/reload` then `/playwright-setup` again.");
+		await finish(false, "playwright is installed but could not be resolved by the extension. Try `/reload` then `/browser-setup` again.");
 		return;
 	}
 
@@ -408,7 +408,7 @@ async function runPlaywrightSetup(ctx: ExtensionCommandContext, force: boolean) 
 				"- browser_open, browser_click, browser_type, browser_content\n" +
 				"- browser_eval, browser_screenshot, browser_status, browser_close\n\n" +
 				"- The main agent can call them directly.\n" +
-				"- Subagents can drive the browser too — each gets its own page session.\n" +
+				"- Subagents can drive the browser too — each agent is bound to one browser; it is never started twice.\n" +
 				`- Screenshots are saved to ${path.join(homedir(), ".pi", "agent", "browser", "shots")}.`,
 		);
 	} catch (error) {
@@ -445,13 +445,19 @@ function killDaemon(): void {
 
 export default function (pi: ExtensionAPI) {
 
-	pi.registerCommand("playwright-setup", {
+	const setupHandler = async (args: string | undefined, ctx: ExtensionCommandContext) => {
+		const force = (args ?? "").trim().split(/\s+/).includes("force");
+		await runPlaywrightSetup(ctx, force);
+	};
+	pi.registerCommand("browser-setup", {
 		description:
-			"Install playwright + chromium for the browser tools. Usage: /playwright-setup [force] — force reinstalls even if already present.",
-		handler: async (args, ctx) => {
-			const force = (args ?? "").trim().split(/\s+/).includes("force");
-			await runPlaywrightSetup(ctx, force);
-		},
+			"Install playwright + chromium for the browser tools. Usage: /browser-setup [force] — force reinstalls even if already present.",
+		handler: setupHandler,
+	});
+	// Older name, kept as an alias.
+	pi.registerCommand("playwright-setup", {
+		description: "Alias of /browser-setup.",
+		handler: setupHandler,
 	});
 
 	const requireText = (params: Record<string, unknown>, name: string): string | undefined => {
@@ -463,7 +469,7 @@ export default function (pi: ExtensionAPI) {
 		name: "browser_open",
 		label: "Browser Open",
 		description:
-			"Open a URL in the shared browser (headless Chromium) and wait for the page to load. Returns the final URL and page title. The browser persists across turns, so later browser_eval calls act on the same page. If the browser isn't set up yet, the user can run /playwright-setup.",
+			"Open a URL in this agent's browser (headless Chromium) and wait for the page to load. Returns the final URL and page title. Each agent is bound to exactly one browser: if one is already open, the URL simply loads in its existing page — a second browser is never started. The browser persists across turns, so later browser_eval calls act on the same page. If the browser isn't set up yet, the user can run /browser-setup.",
 		promptSnippet: "Open a web page in the browser",
 		parameters: Type.Object({
 			url: Type.String({ description: "The URL to open (http(s):// or file://)" }),
@@ -510,8 +516,8 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "browser_close",
 		label: "Browser Close",
-		description: "Close this session's browser page (frees memory). The daemon stays alive; the next browser_open starts fresh.",
-		promptSnippet: "Close the browser session",
+		description: "Close this agent's browser (frees memory). The daemon stays alive; the next browser_open starts a fresh browser for this agent.",
+		promptSnippet: "Close this agent's browser",
 		parameters: Type.Object({}),
 		async execute() {
 			try {

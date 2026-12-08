@@ -8,8 +8,8 @@ git clone --depth 1 https://github.com/wqLouis/.pi.git ~/.pi/agent/extensions
 ```
 
 Then start pi (or `/reload`) and the tools are live (playwright and chromium
-are installed automatically by `/playwright-setup` inside pi). Commands run in
-pi's TUI: `/subagent`, `/playwright-setup`.
+are installed automatically by `/browser-setup` inside pi). Commands run in
+pi's TUI: `/subagent`, `/browser-setup`.
 
 ## Extensions
 
@@ -19,7 +19,7 @@ self-managing, multi-agent system. Thirteen extensions, loaded from
 
 1. **subagent** — the agent spawns, steers, and scopes subagents that work for it.
 2. **bash-timeout** — commands can't hang the agent forever.
-3. **playwright-browser** — the agent (and its subagents) drive a real browser.
+3. **browser** — the agent (and its subagents) drive a real browser.
 4. **command-code-provider** — Command Code's OpenAI/Anthropic-compatible provider endpoint.
 5. **codemode-default** — `codemode` is active in every session by default.
 6. **agent-mode** — the token maxxing boost: `/tokenmaxxing` toggles a delegate-to-subagents preset, shown as a rainbow beside the thinking effort.
@@ -199,11 +199,14 @@ can't hang the agent forever. It is **enforcement-only**: it sets the timeout
 silently (default 10s, override with `PI_BASH_DEFAULT_TIMEOUT`) and injects no
 system-prompt guidance.
 
-## 3. playwright-browser — real browser automation
+## 3. browser — real browser automation
 
 The browser lives in a **detached daemon process** (`browser-server.mjs`). Each
-client (main agent or subagent) gets its own session/page, so parallel
-subagents don't collide.
+client (main agent or subagent) gets its own session, and **each agent is bound
+to exactly one browser**: getPage calls for a session are serialized, so the
+first caller launches the chromium and every later (or concurrent) call reuses
+it — a second browser can never be started. Parallel subagents keep separate
+browsers and never collide.
 
 **The browser dies with pi.** The daemon is told which pi process owns it
 (`--owner-pid`, the *main* pi process, so a finished subagent turn does not kill
@@ -218,14 +221,14 @@ is killed and replaced on the next browser call.
 |------|---------|
 | `browser_open { url }` | Navigate (http/https/file), returns URL + title |
 | `browser_eval { script }` | Run JS in the page, get stringified result — the main way to drive a page (read text, query the DOM, click, fill inputs, scroll) |
-| `browser_close` | Close this session's page (daemon stays up) |
+| `browser_close` | Close this agent's browser (daemon stays up) |
 
 Only these three tools are exposed: the browser is a shared daemon, so the
 agent drives pages through `browser_eval` instead of a family of narrow tools.
 The daemon itself was trimmed to the routes these tools need (`/open`,
 `/eval`, `/close`, plus `/status` for the health check).
 
-Plus **`/playwright-setup`** — a user command that installs playwright +
+Plus **`/browser-setup`** (alias `/playwright-setup`) — a user command that installs playwright +
 chromium (`bun add -g playwright && playwright install chromium`, with a
 verified headless launch) and reports status, with a `force` flag.
 
@@ -471,9 +474,9 @@ now goes through the user:
 | `PI_SUBAGENT_TOOLS_SET` | Set by the parent when a subagent has an explicit tools list; skips default `codemode` activation in the child |
 | `PI_CACHE_RETENTION` | Prompt-cache retention for child processes: the harness sets `long` so a batch's shared prefix stays cached |
 | `PI_PROMPT_CACHE_KEY` | Prompt-cache key for child processes: the harness sets one key per main session so a batch shares a cache slot (needs the patch from section 7) |
-| `PI_PLAYWRIGHT_IMPORT` | Absolute path to a playwright entry file (override) |
+| `PI_BROWSER_IMPORT` | Absolute path to a playwright entry file (override) |
 | `PI_BROWSER_DAEMON_FILE` | Absolute path to `browser-server.mjs` |
-| `PI_PLAYWRIGHT_GLOBAL_DIR` | Extra global node_modules dir to scan for playwright |
+| `PI_BROWSER_GLOBAL_DIR` | Extra global node_modules dir to scan for playwright |
 
 ## Architecture notes
 
