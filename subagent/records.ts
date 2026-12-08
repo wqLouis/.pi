@@ -4,7 +4,6 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { backendOf } from "./models.ts";
 import {
 	getCurrentMainSessionFile,
 	recordFile,
@@ -12,7 +11,7 @@ import {
 	sessionFileForRecord,
 	subagentDir,
 } from "./state.ts";
-import type { SubagentBackend, SubagentRecord } from "./types.ts";
+import type { SubagentRecord } from "./types.ts";
 import { extractText, sleep } from "./usage.ts";
 
 export function newSubagentId(): string {
@@ -91,12 +90,8 @@ export function findRecordByName(name: string): SubagentRecord | undefined {
 	return prefixed.length === 1 ? prefixed[0] : undefined;
 }
 
-/**
- * Number of live subagents across all sessions of this process's agent dir.
- * Pass a backend to count only that backend's pool (pi and opencode run
- * independently, each bounded by its own limit).
- */
-export function countRunningSubagents(backend?: SubagentBackend): number {
+/** Number of live subagents across all sessions of this process's agent dir. */
+export function countRunningSubagents(): number {
 	let count = 0;
 	try {
 		for (const file of fs.readdirSync(subagentDir())) {
@@ -104,7 +99,6 @@ export function countRunningSubagents(backend?: SubagentBackend): number {
 			try {
 				const rec = JSON.parse(fs.readFileSync(path.join(subagentDir(), file), "utf-8")) as SubagentRecord;
 				if (rec?.status !== "running") continue;
-				if (backend && backendOf(rec) !== backend) continue;
 				// A run with no live pid (killed/quit/suspended) is not actually consuming a slot.
 				if (rec.suspended || rec.pid == null) continue;
 				try {

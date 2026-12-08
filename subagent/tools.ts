@@ -6,9 +6,8 @@
 import * as fs from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { configFile, getMaxAutoResumes, getMaxOpencodeSubagents, getMaxSubagents, loadConfig } from "./config.ts";
-import { DEFAULT_OPENCODE_MODEL, DEFAULT_SUBAGENT_PROMPT, OPENCODE_DEFAULT_EFFORT } from "./constants.ts";
-import { isOpencodeCliModel, modelKnownToPi } from "./models.ts";
+import { configFile, getMaxAutoResumes, getMaxSubagents, loadConfig } from "./config.ts";
+import { DEFAULT_SUBAGENT_PROMPT } from "./constants.ts";
 import {
 	countRunningSubagents,
 	findRecordByName,
@@ -147,7 +146,6 @@ export function registerMainTools(pi: ExtensionAPI): void {
 		promptGuidelines: [
 			"Use subagent_interrupt to steer a subagent: it continues with its full previous context, and any in-flight turn is killed immediately so your message takes effect now.",
 			"When a subagent errors (you receive a subagent-error message or a failed result), resolve it by steering it with subagent_interrupt (it resumes with full context) or respawning with a subagent spawn tool; use subagent_result to inspect the transcript first.",
-			"After interrupting, the subagent keeps its full session history, so it can continue from where it was while following the new instruction. You do not need to wait for it — end your turn with a short status summary if you need the new result to continue; the harness notifies you when the new turn finishes and wakes you up.",
 		],
 		parameters: InterruptParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -215,7 +213,7 @@ export function registerMainTools(pi: ExtensionAPI): void {
 		name: "subagent_list",
 		label: "Subagent List",
 		description:
-			"List spawned subagents: name, id, status (running/idle/error), model, turn count, usage, and a preview of their latest output. Also shows each pool's running count vs its limit (pi: maxSubagents, opencode: maxOpencodeSubagents — independent pools).",
+			"List spawned subagents: name, id, status (running/idle/error), model, turn count, usage, and a preview of their latest output. Also shows the running count vs the limit.",
 		promptSnippet: "List spawned subagents and their status",
 		parameters: ListParams,
 		async execute(_toolCallId, _params, _signal, _onUpdate, _ctx) {
@@ -233,9 +231,8 @@ export function registerMainTools(pi: ExtensionAPI): void {
 
 			const out: string[] = [];
 			const maxSubagents = getMaxSubagents();
-			const maxOpencodeSubagents = getMaxOpencodeSubagents();
 			out.push(
-				`Running: ${countRunningSubagents("pi")}/${poolLimitText(maxSubagents)} pi · ${countRunningSubagents("opencode")}/${poolLimitText(maxOpencodeSubagents)} opencode (independent pools) · total spawned: ${records.length}`,
+				`Running: ${countRunningSubagents()}/${poolLimitText(maxSubagents)} · total spawned: ${records.length}`,
 			);
 			if (records.length === 0) {
 				out.push("No subagents spawned yet. Use a subagent spawn tool to delegate work.");
@@ -244,7 +241,7 @@ export function registerMainTools(pi: ExtensionAPI): void {
 				for (const rec of records) {
 					const usage = formatUsage(rec.totalUsage, rec.model);
 					out.push(
-						`- ${recordLabel(rec)} [${rec.status}] · model: ${rec.model ?? "session"}${rec.thinkingLevel ? ` · thinking: ${rec.thinkingLevel}` : ""}${rec.opencodeEffort ? ` · effort: ${rec.opencodeEffort}` : ""} · created: ${new Date(rec.createdAt).toLocaleString()}` +
+						`- ${recordLabel(rec)} [${rec.status}] · model: ${rec.model ?? "session"}${rec.thinkingLevel ? ` · thinking: ${rec.thinkingLevel}` : ""} · created: ${new Date(rec.createdAt).toLocaleString()}` +
 							(rec.pendingMessages?.length ? `\n  queued messages: ${rec.pendingMessages.length}` : "") +
 							`\n  last output: ${firstLine(rec.lastOutput).slice(0, 120) || "(none)"}` +
 							(usage ? `\n  usage: ${usage}` : ""),
@@ -346,60 +343,38 @@ export function registerMainTools(pi: ExtensionAPI): void {
 		name: "subagent_config",
 		label: "Subagent Config",
 		description:
-			"Show the effective subagent configuration: the user-configured backend/model/thinking level/system prompt/cwd/tools/limits (from ~/.pi/agent/subagent-config.json), the opencode model+effort, the current session model fallback, and how many subagents are running right now vs each pool's limit.",
+			"Show the effective subagent configuration: the user-configured model/thinking level/system prompt/cwd/tools/limits (from ~/.pi/agent/subagent-config.json), the current session model fallback, and how many subagents are running right now vs the limit.",
 		promptSnippet: "Show subagent configuration and current usage",
 		parameters: ConfigParams,
 		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
 			const cfg = loadConfig();
 			const sessionModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-			const piRunning = countRunningSubagents("pi");
-			const opencodeRunning = countRunningSubagents("opencode");
+			const running = countRunningSubagents();
 			const maxSubagents = getMaxSubagents();
-			const maxOpencodeSubagents = getMaxOpencodeSubagents();
 			const out: string[] = [];
 			out.push(`Config file: ${configFile()}`);
-			out.push(
-				"Spawn tools: subagent_spawn = pi · subagent_spawn_opencode = OpenCode — the enabled spawn tool picks the backend (enable one with /tools).",
-			);
 			out.push(`User-configured model: ${cfg.model ?? "(not set — inherits session model)"}`);
 			out.push(`Current session model: ${sessionModel ?? "(none)"}`);
 			out.push(`Effective model for new subagents: ${cfg.model ?? sessionModel ?? "(none)"}`);
-			out.push(
-				`Thinking level (pi backend): ${cfg.thinkingLevel ?? "(model default)"}${
-					isOpencodeCliModel(cfg.model) && !modelKnownToPi(ctx, cfg.model) ? " (model is opencode-backed)" : ""
-				}`,
-			);
-			out.push(`OpenCode model (opencode backend): ${cfg.opencodeModel ?? DEFAULT_OPENCODE_MODEL}`);
-			out.push(
-				`OpenCode effort: ${cfg.opencodeEffort && cfg.opencodeEffort !== OPENCODE_DEFAULT_EFFORT ? cfg.opencodeEffort : "(model default)"}`,
-			);
+			out.push(`Thinking level: ${cfg.thinkingLevel ?? "(model default)"}`);
 			out.push(`Custom system prompt: ${cfg.systemPrompt ? `set (${cfg.systemPrompt.length} chars)` : `(default, ${DEFAULT_SUBAGENT_PROMPT.length} chars)`}`);
 			out.push(`Working directory: ${cfg.cwd ?? "(current directory)"}`);
 			out.push(`Tool allowlist: ${cfg.tools ?? "(all tools)"}`);
-			out.push(
-				`Subagents running — pi: ${piRunning}/${poolLimitText(maxSubagents)} (maxSubagents) · opencode: ${opencodeRunning}/${poolLimitText(maxOpencodeSubagents)} (maxOpencodeSubagents, independent pools)`,
-			);
+			out.push(`Subagents running: ${running}/${poolLimitText(maxSubagents)} (maxSubagents)`);
 			out.push(
 				`Default edit scope: ${cfg.scope ? (Array.isArray(cfg.scope) ? cfg.scope.join(", ") : cfg.scope) : "(none — full access)"}`,
 			);
 			out.push(`Allow temp writes: ${cfg.allowTmp === false ? "no" : "yes"}`);
 			out.push(`Auto-resume on session resume: ${cfg.autoResume === false ? "no" : "yes"} (limit ${getMaxAutoResumes()})`);
-			out.push(
-				"Set the model with `/subagent model <provider/id>` (or `opencode/<id>` for the opencode backend); " +
-					"open the panel with `/subagent config` to set the thinking level, opencode model/effort, and limits. " +
-					"The backend is chosen by the enabled spawn tool, not here; models, thinking levels, and efforts are set here.",
-			);
+			out.push("Set the model with `/subagent model <provider/id>`; open the panel with `/subagent config` to set the thinking level and limits.");
 			return {
 				content: [{ type: "text", text: out.join("\n") }],
 				details: {
 					config: cfg,
 					sessionModel,
 					effectiveModel: cfg.model ?? sessionModel,
-					runningSubagents: piRunning + opencodeRunning,
-					runningPi: piRunning,
-					runningOpencode: opencodeRunning,
+					runningSubagents: running,
 					maxSubagents,
-					maxOpencodeSubagents,
 					defaultScope: cfg.scope,
 					allowTmp: cfg.allowTmp !== false,
 				},

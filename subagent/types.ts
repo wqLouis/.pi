@@ -6,7 +6,6 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 
 export type SubagentStatus = "running" | "idle" | "error";
-export type SubagentBackend = "pi" | "opencode";
 
 export interface RunUsage {
 	input: number;
@@ -47,15 +46,6 @@ export interface SubagentRecord {
 	/** Tool allowlist passed to this run (`--tools`), fixed at spawn time. */
 	tools?: string;
 
-	/** Which runtime executes this subagent: the pi CLI (default) or the opencode CLI. */
-	backend?: SubagentBackend;
-	/** OpenCode effort/variant selected for this subagent (undefined = the model's default). */
-	opencodeEffort?: string;
-	/** Persistent opencode ACP session id, so a later turn resumes the same conversation. */
-	opencodeSessionId?: string;
-	/** opencode turns started so far; the subagent preamble is injected on the first one only. */
-	opencodeTurns?: number;
-
 	scope?: string[];
 
 	allowTmp?: boolean;
@@ -94,25 +84,13 @@ export interface SubagentConfig {
 	model?: string;
 	/** Thinking level for pi-backed subagents; undefined lets the model default apply. */
 	thinkingLevel?: ThinkingLevel;
-	/**
-	 * Legacy backend preference. The spawn tool that is enabled decides the
-	 * backend (`subagent_spawn` = pi, `subagent_spawn_opencode` = OpenCode), so
-	 * this no longer selects it for main-agent spawns.
-	 */
-	backend?: SubagentBackend;
-	/** OpenCode model id used when the backend is opencode (default: a free model). */
-	opencodeModel?: string;
-	/** OpenCode effort/variant for opencode-backed subagents (undefined = model default). */
-	opencodeEffort?: string;
 	systemPrompt?: string;
 	cwd?: string;
 	/** Comma-separated tool allowlist passed to pi children as `--tools`; unset = child defaults. */
 	tools?: string;
 
-	/** Concurrent pi-backed subagents allowed. 0 disables pi subagents. */
+	/** Concurrent subagents allowed. 0 disables subagents. */
 	maxSubagents?: number;
-	/** Concurrent opencode-backed subagents allowed; an independent pool. 0 disables opencode subagents. */
-	maxOpencodeSubagents?: number;
 	/** Automatically resume interrupted subagents when a session is resumed/reloaded. Default true. */
 	autoResume?: boolean;
 	/** Maximum automatic resumes per subagent before it is marked as errored. Default 3. */

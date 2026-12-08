@@ -24,11 +24,10 @@ export function registerChildHooks(pi: ExtensionAPI): void {
 	})();
 	const envBlockTmp = process.env.PI_SUBAGENT_SCOPE_BLOCK_TMP === "1";
 	const tmpDir = os.tmpdir();
-	const taskBoardFile = process.env.PI_TASK_BASE ? path.resolve(path.join(process.env.PI_TASK_BASE, "TASK.md")) : undefined;
 
 	// Always registered inside a subagent so a scope added/changed later (via
 	// subagent_scope) takes effect live, even for a subagent spawned without one.
-	pi.on("tool_call", (event, ctx) => {
+	pi.on("tool_call", (event) => {
 		if (event.toolName !== "write" && event.toolName !== "edit") return undefined;
 		const target = (event.input as { path?: string }).path;
 		if (!target) return undefined;
@@ -38,8 +37,6 @@ export function registerChildHooks(pi: ExtensionAPI): void {
 		const blockTmp = live.found && typeof live.allowTmp === "boolean" ? !live.allowTmp : envBlockTmp;
 		const targetAbs = path.resolve(target.replace(/^@/, ""));
 		if (isWithinScope(targetAbs, scope)) return undefined;
-		const logicalTaskBoardFile = path.resolve(ctx.cwd, "TASK.md");
-		if (taskBoardFile && (targetAbs === taskBoardFile || targetAbs === logicalTaskBoardFile)) return undefined;
 		if (!blockTmp && isWithinScope(targetAbs, [tmpDir])) return undefined;
 		return {
 			block: true,

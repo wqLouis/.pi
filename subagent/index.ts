@@ -1,7 +1,7 @@
 /**
  * Subagent extension entry point.
  *
- * Spawns and manages pi/opencode subagent processes: background runs with
+ * Spawns and manages pi subagent processes: background runs with
  * completion notifications, steering/interrupts, edit scopes, auto-resume, and
  * a settings panel (`/subagent config`).
  */

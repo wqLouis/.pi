@@ -2,11 +2,11 @@
  * Codemode by default, and explicitly recommended.
  *
  * `codemode` is registered inactive by pi. This extension activates it at the
- * start of every session (and after `/reload`) and keeps it active: it is the
- * harness's scripting layer, so it is never switched off by the tool loadout.
+ * start of every session (and after `/reload`) and keeps it active: with
+ * `codemode.mode: "only"` it is the model's only path to every tool.
  *
- * It also adds a system-prompt section that tells the agent to work through
- * codemode scripts instead of chaining single tool calls.
+ * It also adds a short system-prompt section telling the agent to do all tool
+ * work through codemode scripts and to filter results inside them.
  *
  * Explicit configuration wins: `--tools`, `--no-tools`, or a plain
  * `defaultTools` list that omits `codemode` is left alone. Opt out for one
@@ -21,11 +21,9 @@ const CODEMODE_TOOL = "codemode";
 const SECTION_NAME = "codemode";
 
 const CODEMODE_SECTION = [
-	"Use the codemode tool for all tool work. Do not call tools directly.",
-	"",
-	"- Never call a tool directly. Write one codemode script per step instead: it runs the calls (independent ones with `Promise.allSettled`), chains them, and returns only the part you need.",
-	"- A direct tool call is a mistake, not a shortcut: even a single step belongs in a script.",
-	"- The script output is what reaches you, so filter large results inside the script instead of pulling everything into the conversation.",
+	"Do all tool work through the codemode tool: one script per step, independent calls in",
+	"parallel with `Promise.allSettled`, and large results filtered inside the script so only",
+	"what you need reaches your context.",
 ].join("\n");
 
 function explicitToolsOmitCodemode(pi: ExtensionAPI): boolean {

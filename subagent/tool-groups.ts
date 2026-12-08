@@ -16,10 +16,8 @@
  *
  * An extension can split itself into separately selectable registries by giving
  * a tool a `namespace`: its unit id becomes `<path>#<namespace>` and its label
- * the namespace name. The subagent extension uses this to expose the pi and
- * OpenCode spawn tools as two units (`subagent-pi`, `subagent-opencode`), so a
- * session enables only the backend it uses. Selecting such a sub-unit also
- * selects its extension's base unit, which holds the shared tools.
+ * the namespace name. Selecting such a sub-unit also selects its
+ * extension's base unit, which holds the shared tools.
  */
 
 import { getKeybindings, matchesKey, truncateToWidth, type Component } from "@earendil-works/pi-tui";

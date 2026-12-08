@@ -6,12 +6,10 @@
 
 import type { ChildProcess } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { spawnOpencodeProcess } from "./backends/opencode.ts";
 import { spawnSubagentProcess, type SpawnedProcess } from "./backends/pi.ts";
 import { DETAIL_CHARS, KILL_GRACE_MS, PREVIEW_CHARS, RESUME_WAIT_MS } from "./constants.ts";
-import { getAutoResume, getMaxAutoResumes, maxForBackend } from "./config.ts";
-import { backendOf } from "./models.ts";
-import { buildCompletionText, buildResumePrompt, childTaskBase } from "./prompts.ts";
+import { getAutoResume, getMaxAutoResumes, getMaxSubagents } from "./config.ts";
+import { buildCompletionText, buildResumePrompt } from "./prompts.ts";
 import {
 	countRunningSubagents,
 	isPidAlive,
@@ -104,11 +102,7 @@ export async function reconcileAndAutoResume(api: ExtensionAPI, ctx: ExtensionCo
 	if (candidates.length === 0) return;
 
 	const maxResumes = getMaxAutoResumes();
-	// pi and opencode are independent pools, each bounded by its own limit.
-	const live: Record<"pi" | "opencode", number> = {
-		pi: countRunningSubagents("pi"),
-		opencode: countRunningSubagents("opencode"),
-	};
+	let live = countRunningSubagents();
 	const resumed: string[] = [];
 	const skipped: string[] = [];
 
@@ -133,13 +127,12 @@ export async function reconcileAndAutoResume(api: ExtensionAPI, ctx: ExtensionCo
 			skipped.push(rec.id);
 			continue;
 		}
-		const pool = backendOf(rec);
-		if (live[pool] >= maxForBackend(pool)) {
+		if (live >= getMaxSubagents()) {
 			skipped.push(rec.id);
 			continue;
 		}
 		if (await resumeInterrupted(api, ctx, rec)) {
-			live[pool]++;
+			live++;
 			resumed.push(rec.id);
 		} else {
 			skipped.push(rec.id);
@@ -192,7 +185,7 @@ export function suspendAllRunning(): void {
 	running.clear();
 }
 
-/** Kick off a background turn for `rec` (spawning its backend process) and register it. */
+/** Kick off a background turn for `rec` (spawning its process) and register it. */
 export async function startBackground(
 	api: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -206,15 +199,12 @@ export async function startBackground(
 		};
 	}
 
-	// pi and opencode run in independent pools, each bounded by its own limit.
-	const pool = backendOf(rec);
-	const poolLimit = maxForBackend(pool);
-	const poolRunning = countRunningSubagents(pool);
+	const poolLimit = getMaxSubagents();
+	const poolRunning = countRunningSubagents();
 	if (poolRunning >= poolLimit) {
-		const label = pool === "opencode" ? "opencode subagents" : "subagents";
 		return {
 			started: false,
-			error: `Maximum concurrent ${label} reached (${poolRunning}/${poolLimit} running).`,
+			error: `Maximum concurrent subagents reached (${poolRunning}/${poolLimit} running).`,
 		};
 	}
 
@@ -227,8 +217,7 @@ export async function startBackground(
 	let done: Promise<RunResult>;
 	let control: RpcControl | undefined;
 	try {
-		const spawnFn = backendOf(rec) === "opencode" ? spawnOpencodeProcess : spawnSubagentProcess;
-		const spawned: SpawnedProcess = await spawnFn(
+		const spawned: SpawnedProcess = await spawnSubagentProcess(
 			rec,
 			userText,
 			0,
@@ -248,7 +237,6 @@ export async function startBackground(
 					{ deliverAs: "followUp", triggerTurn: true },
 				);
 			},
-			childTaskBase(ctx, rec.id),
 		);
 		proc = spawned.proc;
 		done = spawned.done;

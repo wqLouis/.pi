@@ -1,15 +1,10 @@
 /**
- * Spawn tool registries: one per backend.
- *
- * pi and OpenCode subagents are separate tool registries (`subagent-pi`,
- * `subagent-opencode`), so a session's tool selection enables only the backend
- * it uses. Both spawn tools share this implementation; the backend is fixed by
- * the tool, not a parameter.
+ * The spawn tool: delegates work to background pi subagents, one per task.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { loadConfig, maxForBackend, resolveSpawnOptions } from "./config.ts";
+import { getMaxSubagents, loadConfig, resolveSpawnOptions } from "./config.ts";
 import { buildPrefillBlock } from "./prompts.ts";
 import { recentReads } from "./reads.ts";
 import {
@@ -25,10 +20,10 @@ import { startBackground } from "./runtime.ts";
 import { normalizeScope } from "./scope.ts";
 import { isSubagentProcess } from "./state.ts";
 import { errorDetails, poolDisabledMessage } from "./tool-messages.ts";
-import type { SubagentBackend, SubagentDetails, SubagentRecord, TaskAssignment } from "./types.ts";
+import type { SubagentDetails, SubagentRecord, TaskAssignment } from "./types.ts";
 import { EMPTY_USAGE, firstLine } from "./usage.ts";
 
-/** Arguments accepted by both spawn tools (the backend comes from the tool). */
+/** Arguments accepted by the spawn tool. */
 interface SpawnArgs {
 	task?: string;
 	name?: string;
@@ -146,64 +141,45 @@ function toAssignments(value: unknown): TaskAssignment[] {
 	return out;
 }
 
-/** Tool name of a backend's spawn registry. */
-export function spawnToolName(backend: SubagentBackend): string {
-	return backend === "opencode" ? "subagent_spawn_opencode" : "subagent_spawn";
+const SPAWN_TOOL = "subagent_spawn";
+
+function spawnDescription(): string {
+	return (
+		"Spawn subagent(s) to work in isolated contexts (their own sessions). " +
+		"Pass task + name for one background subagent, or tasks (array of { task, name, scope? }) to spawn one per task. " +
+		"Provide exactly one of task or tasks, and a name for every subagent (names must be unique). " +
+		"All spawns are asynchronous: the tool returns immediately. Do NOT sleep, poll, or wait — if you need a result to continue, end your turn with a short status summary; the harness notifies you as soon as each one completes and wakes you up. " +
+		"Model, thinking level, cwd, and tools are user configuration (/subagent config) — this tool only chooses the tasks."
+	);
 }
 
-function spawnDescription(backend: SubagentBackend): string {
-	const common =
-		"Pass task + name for one background subagent. Pass tasks (array of { task, name, scope? }) to spawn one background subagent per task. Provide exactly one of task or tasks, and a name for every subagent (names must be unique). All spawns are asynchronous: the tool returns immediately. Do NOT sleep, poll, or wait for a subagent to finish — if you need a result to continue, end your turn with a short status summary of what is in flight; the harness notifies you as soon as each one completes and wakes you up. Models, thinking levels, efforts, cwd, and tools are user configuration (/subagent config) — this tool only chooses the tasks.";
-	if (backend === "opencode") {
-		return `Spawn OpenCode-backed subagent(s) to work in isolated contexts (their own sessions). OpenCode runs as a separate agent with its own tools and models, so give it a self-contained task. ${common}`;
-	}
-	return `Spawn pi-backed subagent(s) to work in isolated contexts (their own sessions). ${common}`;
-}
-
-function spawnGuidelines(backend: SubagentBackend): string[] {
-	const tool = spawnToolName(backend);
-	const other = spawnToolName(backend === "opencode" ? "pi" : "opencode");
+function spawnGuidelines(): string[] {
 	return [
-		"Always give every subagent a short unique name via name (single) or tasks[].name. The name is its handle in listings and notifications, and is what subagent_interrupt/subagent_result/subagent_forget use.",
-		"Pass tasks (array of { task, name?, scope? }) to run several independent subagents in parallel; each runs in the background with automatic completion notifications.",
-		"When multiple subagents need the same files, pass prefillReads (file paths): the files are read once and injected verbatim, identically, into every spawned subagent's context before the task — the subagents share that prompt-cache prefix instead of each issuing their own reads (better cache hits, fewer read calls).",
-		"Spawns are always asynchronous: the tool returns immediately and you are notified when each subagent finishes. Never sleep, poll, or wait for a subagent. If the next step depends on a result, end your turn now with a short summary of what is in flight and what remains; the completion message wakes you up and you continue from there. Otherwise keep working on other tasks.",
-		"Give each task a narrow edit scope so the harness can block writes outside those files or directories — use this to keep parallel subagents from colliding on the same files.",
-		`${tool} spawns ${backend === "opencode" ? "OpenCode" : "pi"} subagents; when ${other} is also enabled, use it for ${backend === "opencode" ? "pi" : "OpenCode"} subagents.`,
-		"Use subagent_interrupt to steer a running subagent urgently — it kills the current turn and restarts it immediately with your message, keeping the subagent's full previous context.",
-		"Change a subagent's edit scope after spawning with subagent_scope (it takes effect live, even mid-run).",
-		`If a subagent errors, steer it to fix the error with subagent_interrupt or respawn it with ${tool} — don't just give up.`,
-		"pi and opencode subagents draw on independent concurrency pools: pi is capped by maxSubagents, opencode by maxOpencodeSubagents — so spawning opencode subagents never blocks pi ones. A limit of 0 disables that pool. Check subagent_config for each pool's usage. Spawn only as many as you actually need.",
+		"Give every subagent a short unique name (name, or tasks[].name); it is the handle subagent_interrupt/subagent_result/subagent_forget use.",
+		"Pass tasks (array of { task, name?, scope? }) to run independent subagents in parallel. Give each a narrow edit scope so parallel agents cannot collide on the same files.",
+		"Pass prefillReads (file paths) when several subagents need the same files: they are read once and injected into every child, so the batch shares a cached prompt prefix.",
+		"Spawns are asynchronous: never sleep or poll. If you need a result to continue, end your turn with a short summary of what is in flight; the completion notification wakes you.",
+		"Steer a running subagent with subagent_interrupt (it restarts with your message, keeping its context) and change its scope live with subagent_scope. On error, steer it to fix or respawn — don't give up.",
 	];
 }
 
-/** Register one spawn tool per backend, each its own selectable unit. */
+/** Register the spawn tool. */
 export function registerSpawnTools(pi: ExtensionAPI): void {
-	for (const backend of ["pi", "opencode"] as const) registerSpawnTool(pi, backend);
-}
-
-function registerSpawnTool(pi: ExtensionAPI, backend: SubagentBackend): void {
 	pi.registerTool({
-		name: spawnToolName(backend),
-		label: backend === "opencode" ? "Subagent Spawn (OpenCode)" : "Subagent Spawn",
-		namespace: {
-			name: `subagent-${backend}`,
-			description: `Spawn ${backend === "opencode" ? "OpenCode" : "pi"}-backed subagents`,
-		},
-		description: spawnDescription(backend),
-		promptSnippet:
-			backend === "opencode"
-				? "Spawn isolated OpenCode subagent(s) to delegate work to"
-				: "Spawn isolated pi subagent(s) to delegate work to",
-		promptGuidelines: spawnGuidelines(backend),
+		name: SPAWN_TOOL,
+		label: "Subagent Spawn",
+		namespace: { name: "subagent", description: "Spawn pi subagents" },
+		description: spawnDescription(),
+		promptSnippet: "Spawn isolated subagent(s) to delegate work to",
+		promptGuidelines: spawnGuidelines(),
 		parameters: SpawnParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			return executeSpawn(pi, backend, params as SpawnArgs, ctx);
+			return executeSpawn(pi, params as SpawnArgs, ctx);
 		},
 	});
 }
 
-async function executeSpawn(pi: ExtensionAPI, backend: SubagentBackend, params: SpawnArgs, ctx: ExtensionContext) {
+async function executeSpawn(pi: ExtensionAPI, params: SpawnArgs, ctx: ExtensionContext) {
 	const task = params.task?.trim();
 	const assignments = toAssignments(params.tasks);
 	const prefillReads: string[] = toStringArray(params.prefillReads) ?? [];
@@ -246,30 +222,27 @@ async function executeSpawn(pi: ExtensionAPI, backend: SubagentBackend, params: 
 	}
 
 	// Multi-task path: one independent background subagent per task, no shared
-	// exploration. Tasks share the user's configuration (model, thinking
-	// level/effort, cwd, tools); the backend is fixed by the tool.
+	// exploration. Tasks share the user's configuration (model, thinking level,
+	// cwd, tools).
 	if (assignments.length > 0) {
-		const opts2 = resolveSpawnOptions(ctx, { backend });
+		const opts2 = resolveSpawnOptions(ctx);
 
-		// Pre-check this backend's pool before starting anything, so a batch
-		// cannot half-start.
-		const poolLimit = maxForBackend(opts2.backend);
+		// Pre-check the pool before starting anything, so a batch cannot half-start.
+		const poolLimit = getMaxSubagents();
 		if (poolLimit === 0) {
 			return {
-				content: [{ type: "text", text: poolDisabledMessage(opts2.backend) }],
+				content: [{ type: "text", text: poolDisabledMessage() }],
 				details: errorDetails(""),
 				isError: true,
 			};
 		}
-		const free = Math.max(0, poolLimit - countRunningSubagents(opts2.backend));
+		const free = Math.max(0, poolLimit - countRunningSubagents());
 		if (assignments.length > free) {
-			const label = opts2.backend === "opencode" ? "opencode subagent" : "subagent";
-			const key = opts2.backend === "opencode" ? "maxOpencodeSubagents" : "maxSubagents";
 			return {
 				content: [
 					{
 						type: "text",
-						text: `This spawn has ${assignments.length} ${label} task(s) but only ${free} of ${poolLimit} ${label} slots are free (pi and opencode pools are independent). Spawn fewer tasks or raise ${key} (/subagent config ${key} N).`,
+						text: `This spawn has ${assignments.length} subagent task(s) but only ${free} of ${poolLimit} slots are free. Spawn fewer tasks or raise maxSubagents (/subagent config maxSubagents N).`,
 					},
 				],
 				details: errorDetails(""),
@@ -288,9 +261,7 @@ async function executeSpawn(pi: ExtensionAPI, backend: SubagentBackend, params: 
 				id: newSubagentId(),
 				name: uniqueName(assignment.name, taken),
 				model: opts2.model,
-				backend: opts2.backend,
 				thinkingLevel: opts2.thinkingLevel,
-				opencodeEffort: opts2.opencodeEffort,
 				systemPrompt: opts2.systemPrompt,
 				cwd: opts2.cwd,
 				tools: opts2.tools,
@@ -314,7 +285,7 @@ async function executeSpawn(pi: ExtensionAPI, backend: SubagentBackend, params: 
 				lines.push(`- ${recordLabel(record)} [error] failed to start: ${bg.error ?? "unknown error"}`);
 			} else {
 				lines.push(
-					`- ${recordLabel(record)} [running]${record.scope ? ` · scope: ${record.scope.join(", ")}` : ""}${opts2.backend === "opencode" ? ` · opencode${opts2.opencodeEffort ? ` (effort: ${opts2.opencodeEffort})` : ""}` : opts2.thinkingLevel ? ` · thinking: ${opts2.thinkingLevel}` : ""} · ${firstLine(assignment.task)}`,
+					`- ${recordLabel(record)} [running]${record.scope ? ` · scope: ${record.scope.join(", ")}` : ""}${opts2.thinkingLevel ? ` · thinking: ${opts2.thinkingLevel}` : ""} · ${firstLine(assignment.task)}`,
 				);
 			}
 		}
@@ -348,27 +319,24 @@ async function executeSpawn(pi: ExtensionAPI, backend: SubagentBackend, params: 
 		};
 	}
 
-	const opts = resolveSpawnOptions(ctx, { backend });
+	const opts = resolveSpawnOptions(ctx);
 
-	// Each backend has its own concurrency pool.
-	const poolLimit = maxForBackend(opts.backend);
+	const poolLimit = getMaxSubagents();
 	if (poolLimit === 0) {
 		return {
-			content: [{ type: "text", text: poolDisabledMessage(opts.backend) }],
+			content: [{ type: "text", text: poolDisabledMessage() }],
 			details: errorDetails(""),
 			isError: true,
 		};
 	}
-	const poolRunning = countRunningSubagents(opts.backend);
+	const poolRunning = countRunningSubagents();
 	if (poolRunning >= poolLimit) {
-		const label = opts.backend === "opencode" ? "opencode subagents" : "subagents";
-		const key = opts.backend === "opencode" ? "maxOpencodeSubagents" : "maxSubagents";
 		return {
 			content: [
 				{
 					type: "text",
 					text:
-						`Maximum concurrent ${label} reached (${poolRunning}/${poolLimit} running). Wait for completion notifications or forget agents (subagent_forget) before spawning more. Raise ${key} in the settings (/subagent config ${key} N) if you need more.`,
+						`Maximum concurrent subagents reached (${poolRunning}/${poolLimit} running). Wait for completion notifications or forget agents (subagent_forget) before spawning more. Raise maxSubagents in the settings (/subagent config maxSubagents N) if you need more.`,
 				},
 			],
 			details: errorDetails(""),
@@ -391,9 +359,7 @@ async function executeSpawn(pi: ExtensionAPI, backend: SubagentBackend, params: 
 		id: newSubagentId(),
 		name: uniqueName(sanitizeName(params.name), existingNames()),
 		model: opts.model,
-		backend: opts.backend,
 		thinkingLevel: opts.thinkingLevel,
-		opencodeEffort: opts.opencodeEffort,
 		systemPrompt: opts.systemPrompt,
 		cwd: opts.cwd,
 		tools: opts.tools,
@@ -429,7 +395,7 @@ async function executeSpawn(pi: ExtensionAPI, backend: SubagentBackend, params: 
 			{
 				type: "text",
 				text:
-					`Spawned subagent ${recordLabel(record)} in the background (model: ${record.model ?? "session model"}${record.thinkingLevel ? `, thinking: ${record.thinkingLevel}` : ""}${record.opencodeEffort ? `, effort: ${record.opencodeEffort}` : ""}).\n` +
+					`Spawned subagent ${recordLabel(record)} in the background (model: ${record.model ?? "session model"}${record.thinkingLevel ? `, thinking: ${record.thinkingLevel}` : ""}).\n` +
 					(scope ? `Edit scope: ${scope.join(", ")} — writes outside are blocked.\n` : "") +
 					`You will be notified when it finishes. Do not sleep or poll for it. If you need its result to continue, end your turn with a short summary of what is in flight and what remains — the completion message wakes you up. Otherwise continue your own work; read its transcript with subagent_result or redirect it with subagent_interrupt.`,
 			},

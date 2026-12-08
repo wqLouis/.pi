@@ -14,26 +14,25 @@ pi's TUI: `/subagent`, `/playwright-setup`.
 ## Extensions
 
 A set of extensions that turn the [pi coding agent](https://github.com/earendil-works/pi) into a
-self-managing, multi-agent system. Eight extensions, loaded from
+self-managing, multi-agent system. Thirteen extensions, loaded from
 `~/.pi/agent/extensions/`:
 
 1. **subagent** — the agent spawns, steers, and scopes subagents that work for it.
 2. **bash-timeout** — commands can't hang the agent forever.
 3. **playwright-browser** — the agent (and its subagents) drive a real browser.
-4. **agent-tasks** — a plain-markdown task board per session.
-5. **command-code-provider** — Command Code's OpenAI/Anthropic-compatible provider endpoint.
-6. **codemode-default** — `codemode` is active in every session by default.
-7. **agent-mode** — pick TOKEN MAXING (delegate to subagents) or SINGLE AGENT at startup and after compaction.
-8. **tool-loadout** — pick the active tools at the start of each session; core tools toggle one by one, extension tools as a unit, and the loadout is fixed on the first turn (reopened after a compaction).
-9. **codemode prompt patch** — the codemode tool prompt tells the model to prefer codemode over single tool calls.
-10. **system-prompt-view** — `/system` shows the live system prompt in gray TUI text plus an approximate token count.
-11. **web-search** — `web_search` / `web_fetch` backed by DeepSeek's Search & Fetch API or EXA.
-12. **pi-docs-section** — pi's `<docs>` system-prompt section only when the session works under a `.pi` path.
-13. **bgjobs** — long shell commands run in the background and call the agent back when they finish.
+4. **command-code-provider** — Command Code's OpenAI/Anthropic-compatible provider endpoint.
+5. **codemode-default** — `codemode` is active in every session by default.
+6. **agent-mode** — the token maxxing boost: `/tokenmaxxing` toggles a delegate-to-subagents preset, shown as a rainbow beside the thinking effort.
+7. **codemode prompt patch** — the codemode tool prompt tells the model to prefer codemode over single tool calls.
+8. **system-prompt-view** — `/system` shows the live system prompt in gray TUI text plus an approximate token count.
+9. **web-search** — `web_search` / `web_fetch` backed by DeepSeek's Search & Fetch API or EXA.
+10. **question** — the agent asks the user a question (choices + free text) and waits for the answer.
+11. **pi-docs-section** — pi's `<docs>` system-prompt section only when the session works under a `.pi` path.
+12. **bgjobs** — long shell commands run in the background and call the agent back when they finish.
+13. **tool-permission** — replaces the built-in `tool_search`: loading a tool the agent does not have asks the user first.
 
 Each extension auto-loads on pi start (or `/reload`); every tool below is
-available to the main agent, and subagents get the browser + bash-timeout
-tools too.
+available to the main agent, and subagents get the browser tools and the bash timeout too.
 
 ## Design: async-first, work as much as possible
 
@@ -42,7 +41,7 @@ should never idle waiting on something while it can still be doing work.
 Everything that takes time is pushed to the background and reports back
 automatically:
 
-- `subagent_spawn` / `subagent_spawn_opencode` — delegate and move on; **every spawn is asynchronous** and the
+- `subagent_spawn` — delegate and move on; **every spawn is asynchronous** and the
   completion **auto-bubbles** as a real message with the subagent's full final response.
   Do not sleep or poll for subagents; the harness wakes the agent when each finishes.
 - `subagent_interrupt` — steering is immediate: it kills the subagent's in-flight turn
@@ -64,34 +63,31 @@ flow back to the top.
 ## 1. subagent — spawn, steer, scope
 
 One generic subagent type (model chosen by the user via `/subagent model`),
-each owning a private pi session file (or an OpenCode session, on the opencode
-backend). Every turn runs a one-shot pi/opencode process against that session,
-so steering truly continues its work with full history.
+each owning a private pi session file. Every turn runs a one-shot pi process
+against that session, so steering truly continues its work with full history.
 
 The extension is a folder project (`subagent/`): `index.ts` (wiring), `tools.ts`
-(shared management tools), `spawn.ts` (the two backend spawn registries),
-`tool-groups.ts` (loadout units), `command.ts`, `runtime.ts` (process registry,
-notify, resume), `config.ts` + `constants.ts` + `types.ts`, `models.ts` (backend
-inference, thinking levels), `records.ts` / `scope.ts` / `state.ts` (persistence
-+ enforcement), `prompts.ts`, `usage.ts`, `child.ts` (in-subagent hooks),
-`backends/pi.ts` + `backends/opencode.ts` (process spawners, ACP probe), and
-`ui/` (settings panel, pickers).
+(management tools), `spawn.ts` (the spawn tool), `tool-groups.ts` (loadout
+units), `command.ts`, `runtime.ts` (process registry, notify, resume), `config.ts`
++ `constants.ts` + `types.ts`, `models.ts` (thinking levels), `records.ts` /
+`scope.ts` / `state.ts` (persistence + enforcement), `prompts.ts`, `usage.ts`,
+`child.ts` (in-subagent hooks), `backends/pi.ts` (process spawner), and `ui/`
+(settings panel, pickers).
 
 | Tool | Purpose |
 |------|---------|
-| `subagent_spawn { task?, name?, tasks?, prefillReads?, scope? }` | Spawn pi-backed subagent(s): one background subagent, or pass `tasks: [{ task, name, scope? }]` for parallel subagents. Provide **exactly one** of `task`/`tasks`, and a unique `name` for every subagent. Model, thinking level, cwd, tools, and system prompt come from the user's configuration |
-| `subagent_spawn_opencode { task?, name?, tasks?, prefillReads?, scope? }` | Same, but every subagent runs on the **OpenCode CLI** (its own agent loop, tools, and free models). Enable only the backend(s) you use with `/tools`: the pi and OpenCode spawn tools are separate registries (`subagent-pi`, `subagent-opencode`) |
+| `subagent_spawn { task?, name?, tasks?, prefillReads?, scope? }` | Spawn subagent(s): one background subagent, or pass `tasks: [{ task, name, scope? }]` for parallel subagents. Provide **exactly one** of `task`/`tasks`, and a unique `name` for every subagent. Model, thinking level, cwd, tools, and system prompt come from the user's configuration |
 | `subagent_interrupt { name, message }` | Steer a subagent now: kills its in-flight turn (or starts a fresh turn if idle) and immediately restarts it with the message (full context preserved) |
 | `subagent_scope { name, scope?, clear?, allowTmp? }` | Change a subagent's edit scope — **live**, even while it is running; `clear: true` restores unrestricted writes |
 | `subagent_list` | Running/finished subagents: name, model, usage, latest output |
 | `subagent_result { name }` | Full transcript: task, steering messages, tool activity, outputs |
 | `subagent_forget { name }` | Interrupt a subagent, then delete it and its session (no error is reported back) |
-| `subagent_config` | Effective config: model, thinking level, OpenCode model/effort, system prompt, cwd, tools, per-pool limits + live usage |
+| `subagent_config` | Effective config: model, thinking level, system prompt, cwd, tools, limit + live usage |
 | `subagent_message { message }` | Bubble-up tool (only inside subagents): send progress, findings, questions, or blockers to the main agent |
 
 Key behaviors:
 
-- **Never sleep for subagents** — `subagent_spawn` (and `subagent_spawn_opencode`) returns immediately and the
+- **Never sleep for subagents** — `subagent_spawn` returns immediately and the
   harness auto-bubbles the completion; the tool description and guidelines
   explicitly tell the agent not to sleep, poll, or wait for subagents. When the
   next step depends on a result, the agent is told to **end its turn** with a
@@ -106,8 +102,8 @@ Key behaviors:
 - **Cheaper children, better cache hits** — four things make a batch of
   subagents cheaper and more cache-friendly:
   1. **A child gets no management tools.** A subagent cannot spawn subagents, so
-     the seven `subagent_*` tools are not registered inside a child: their
-     descriptions would only add ~6k characters to the child's system prompt.
+     the `subagent_*` tools are not registered inside a child: their
+     descriptions would only add characters to the child's system prompt.
      The child keeps `subagent_message` (its bubble channel).
   2. **Auto prefill.** The files the main agent just read are injected into the
      child's first message (the `<shared-context-prefill>` block), so the child
@@ -118,7 +114,7 @@ Key behaviors:
   3. **One cache key per batch.** Every child of a main session is started with
      `PI_PROMPT_CACHE_KEY` (a key derived from the main session), so the
      provider routes them to the same cache slot instead of one slot per child.
-     This needs the `PI_PROMPT_CACHE_KEY` patch from section 9.
+     This needs the `PI_PROMPT_CACHE_KEY` patch from section 7.
   4. **Long cache retention.** Children run with `PI_CACHE_RETENTION=long`, so
      the shared prefix stays cached (24h on providers that support it) instead
      of expiring in minutes. Set `PI_CACHE_RETENTION` yourself to override.
@@ -145,50 +141,17 @@ Key behaviors:
   same as `--mode json`, so usage/output/bubbles are unchanged). The control
   channel is what makes graceful abort-and-continue possible; the child is shut
   down by closing stdin once a turn settles with no continuation queued.
-- **OpenCode backend** — enable the `subagent_spawn_opencode` tool (it is its
-ow unit, `subagent-opencode`, in `/tools`) to run subagents on the **OpenCode CLI**
-instead of pi. Disable `subagent_spawn` (`subagent-pi`) if you never use pi
-subagents; both tools can be enabled at once. The child is launched as
-`opencode acp` and driven over the Agent Client
-  Protocol (newline-delimited JSON-RPC on stdio): `initialize` → `session/new`
-  (or `session/load`) → `session/set_config_option` (model, effort, mode) →
-  `session/prompt`, streaming `session/update` chunks back. This is how pi uses
-  OpenCode's **free models**, which the inference endpoint rejects for any client
-  that is not OpenCode itself. OpenCode runs its own agent loop and tools, so give
-  it a self-contained task; pi receives the final text. The OpenCode session id is
-  stored on the record, so `subagent_interrupt` (idle path) and auto-resume
-  reload the same conversation via `session/load`, and a mid-run
-  `subagent_interrupt` aborts the in-flight turn with `session/cancel` and
-  continues on the same session. Edit scope is conveyed to OpenCode in the
-  first-turn preamble (OpenCode enforces its own permissions). The OpenCode
-  model and effort are user configuration: set them in `/subagent config`
-  (OpenCode model + effort, probed live from the CLI) or with
-  `/subagent config opencodeModel <id>` and
-  `/subagent config opencodeEffort <variant|default>` (default model:
-  `opencode/big-pickle`). The spawn tool decides the backend (`subagent_spawn`
-  = pi, `subagent_spawn_opencode` = OpenCode). Models from pi's own
-  `opencode-go` provider stay on the pi backend.
-- **Thinking levels & efforts are user-configured** — the spawn tools do not
-  take model/thinking/effort parameters; they only take tasks (and prefill
-  reads / scope). For pi subagents, `/subagent config` sets the **thinking level**
-  (`off` … `max`, passed to the child as `--thinking`); the panel lists only the
-  levels the selected model supports (`getSupportedThinkingLevels` from
-  `@earendil-works/pi-ai`). For opencode subagents it sets the model's **effort**
-  (`thought_level` variants probed over ACP, selected alongside the model in the
-  panel's picker and applied with `session/set_config_option`); `default` leaves
-  the model default.
-- **Multi-layer isolation** — nested subagents are rejected (`Nested subagents
-  are not supported.`), and the two backends run in **independent concurrency
-  pools**: at most `maxSubagents` pi subagents (default 4) and at most
-  `maxOpencodeSubagents` opencode subagents (default 2) at the same time, so
-  running opencode work never blocks pi work. Configure with
-  `/subagent config maxSubagents N` / `maxOpencodeSubagents N` (or the matching
-  keys in `subagent-config.json`). A limit of **0 disables that pool**: spawning
-  a subagent on that backend is refused (the other pool is unaffected).
+- **Thinking level is user-configured** — the spawn tool does not take a
+  model/thinking parameter; it only takes tasks (and prefill reads / scope).
+  `/subagent config` sets the **thinking level** (`off` … `max`, passed to the
+  child as `--thinking`); the panel lists only the levels the selected model
+  supports (`getSupportedThinkingLevels` from `@earendil-works/pi-ai`).
+- **Concurrency limit** — at most `maxSubagents` subagents (default 4) run at
+  once. Configure with `/subagent config maxSubagents N`. A limit of **0
+  disables spawning**: a spawn is refused.
 - **Limits visible to every agent** — `subagent_config` and `subagent_list`
-  report each pool's live usage vs its limit (`maxSubagents` / `maxOpencodeSubagents`);
-  the spawn tools refuse to exceed a pool with a clear reason, and a `0` limit
-  says the pool is disabled.
+  report live usage vs the limit (`maxSubagents`); the spawn tool refuses to
+  exceed it with a clear reason.
 - **Named subagents** — every spawn requires a short, unique `name` (single `name` or `tasks[].name`); it is the only handle used by users and agents, in listings, completion notifications, and `subagent_interrupt` / `subagent_result` / `subagent_forget` (exact name or unique prefix). The internal id is never shown and exists only for session-file management.
 - **Bubble channel** — `subagent_message` inside a child is
   emitted as `{"type":"subagent_bubble",...}` JSON lines on the child's
@@ -205,31 +168,24 @@ subagents; both tools can be enabled at once. The child is launched as
   `view [name]` (live, markdown-rendered transcript overlay with scrolling,
   tool-call cards, follow mode, and Esc to close), `result <name>`,
   `interrupt <name> <msg>`, `scope <name> <path|none>`, `forget <name>`,
-  `model [provider/id]` (pi's built-in model selector; an `opencode/<id>` sets the OpenCode model instead),
-  and `config`. `/subagent config` with no arguments opens an interactive panel
-  where every change **saves immediately** (no Ctrl+S):
-  pi model picker (Tab toggles scoped models), thinking level for the selected model,
-  OpenCode model + effort (probed live from the CLI), a **Subagent tools**
-  checklist, `maxSubagents`, `maxOpencodeSubagents` (the opencode pool; both
-  accept `0` to disable the pool),
-  `allowTmp`, `autoPrefill`, `autoResume`, `maxAutoResumes`, plus the current
-  cwd/scope. The
-  same keys are settable non-interactively: `opencodeModel`,
-  `opencodeEffort`, `thinkingLevel`, `tools`, `maxSubagents`,
-  `maxOpencodeSubagents`, `autoPrefill`, `autoResume`, `maxAutoResumes`,
-  `scope`, `allowTmp`.
-  Subagents are spawned by the agent through the spawn tools, not from this
-  command; which backend is enabled is a `/tools` decision (the `subagent-pi`
-  and `subagent-opencode` units).
+  `model [provider/id]` (pi's built-in model selector), and `config`.
+  `/subagent config` with no arguments opens an interactive panel where every
+  change **saves immediately** (no Ctrl+S): pi model picker (Tab toggles scoped
+  models), thinking level for the selected model, a **Subagent tools** checklist,
+  `maxSubagents` (`0` disables spawning), `allowTmp`, `autoPrefill`,
+  `autoResume`, `maxAutoResumes`, plus the current cwd/scope. The same keys are
+  settable non-interactively: `thinkingLevel`, `tools`, `maxSubagents`,
+  `autoPrefill`, `autoResume`, `maxAutoResumes`, `scope`, `allowTmp`.
+  Subagents are spawned by the agent through the spawn tool, not from this
+  command.
 - **Per-subagent tools** — `/subagent config` includes a **Subagent tools**
   checklist (also `/subagent config tools read,bash,edit`, `tools all`, or
   `tools reset`). Core tools toggle one by one; an extension's tools are one
   unit, so a child gets all of an extension's tools or none. The
   comma-separated list is stored as `tools` in `subagent-config.json`, passed to
-  pi-backed children as `--tools`, and reported by `subagent_config`. Unset
-  means the child inherits its normal default tools. Changes apply to newly
-  spawned subagents. OpenCode has its own tool names, so the list is sent there
-  as a preference in the first-turn preamble rather than as a hard allowlist.
+  children as `--tools`, and reported by `subagent_config`. Unset means the
+  child inherits its normal default tools. Changes apply to newly spawned
+  subagents.
 - **Session-based context + auto-resume** — each subagent's private pi session file is
   the durable store of its context. Records are scoped to the owning main session and
   record that session's file, so when the main session is resumed (`--continue`/`--resume`
@@ -241,15 +197,10 @@ subagents; both tools can be enabled at once. The child is launched as
 
 ## 2. bash-timeout — no more hung commands
 
-pi's bash tool has no default timeout; when the agent forgets one, a command
-can hang forever. This extension:
-
-- **Enforces** a default `timeout: 10` on every bash call that omits one
-  (a `tool_call` hook mutates the input before the bash tool runs). Explicit
-  timeouts are respected. Override the default with `PI_BASH_DEFAULT_TIMEOUT`.
-- **Reminds** the agent via a `before_agent_start` guideline appended to the
-  system prompt ("always pass an explicit timeout… a default of 10s is applied
-  when you omit it"), idempotently.
+`bash-timeout.ts` enforces a default timeout on every `bash` call so a command
+can't hang the agent forever. It is **enforcement-only**: it sets the timeout
+silently (default 10s, override with `PI_BASH_DEFAULT_TIMEOUT`) and injects no
+system-prompt guidance.
 
 ## 3. playwright-browser — real browser automation
 
@@ -283,21 +234,7 @@ verified headless launch) and reports status, with a `force` flag.
 
 ---
 
-## 4. agent-tasks — a plain-markdown task board
-
-The task extension provides one plain-text `TASK.md` board per main session.
-Agents always use the logical path `TASK.md`; the extension wraps the built-in
-`read`, `write`, and `edit` tools and transparently redirects that path
-to the session's backing file, so session IDs and other metadata never enter
-the model context.
-
-All subagents inherit the same board through `PI_TASK_BASE`; they do not get
-nested task files. Keep only substantial, multi-step work on the board—do not
-add routine commits, quick checks, or tasks that fit in one or two turns.
-`/task` shows the board (or `/task init` recreates it). Override the backing root
-with `PI_TASK_DIR` (default `/tmp`).
-
-## 5. commandcode — Command Code models
+## 4. commandcode — Command Code models
 
 `commandcode/index.ts` registers Command Code as the `commandcode` provider:
 
@@ -317,14 +254,14 @@ repository.
 (5 minutes short, 1 hour long) and receive Anthropic `cache_control` markers,
 so pi's cache warmer can keep their prefix alive between requests. On the
 OpenAI-compatible path, long retention sends `prompt_cache_retention: "24h"`
-and, via the `PI_PROMPT_CACHE_KEY` patch in section 9, the `prompt_cache_key`
+and, via the `PI_PROMPT_CACHE_KEY` patch in section 7, the `prompt_cache_key`
 that lets a subagent batch share one cached prefix; those models keep
 provider-side prefix caching rather than declaring a lifetime, because their
 cache lifetime is unpublished and a one-token replay is not safe for every
 reasoning model. Cache warming only spends tokens when pi expects to save at
 least $0.05; disable it with `"cacheWarming": "off"` in settings.
 
-## 6. codemode-default — codemode on by default, and recommended
+## 5. codemode-default — codemode on by default, and recommended
 
 pi registers `codemode` inactive. `codemode-default.ts` activates it on every
 `session_start` (including `/reload`), so scripts can call the other tools,
@@ -334,144 +271,76 @@ It is idempotent, respects explicit `--tools`/`--no-tools` selections and plain 
 The canonical setting is also present in `~/.pi/agent/settings.json`:
 
 ```json
-{ "defaultTools": ["+codemode"] }
+{
+  "defaultTools": ["+codemode", "+tool_search"],
+  "codemode": { "mode": "only" }
+}
 ```
 
-**Codemode is not part of the tool selection.** It is the harness's scripting
-layer, so it never appears in the loadout checklist and is always active:
-`/tools none` leaves `codemode` as the only active tool, and `/tools codemode`
-answers that it is always on.
+**Every tool call goes through codemode.** With `codemode.mode: "only"`, pi
+omits the declarations of active `direct` tools from the model's request, and
+the `codemode` description lists every callable tool instead — so the model
+reaches `read`, `bash`, `edit`, and the rest only by writing scripts. The
+`model-only` tools stay declared: `codemode` itself, `tool_search` (see
+section 12 — discovery that loads tools the agent does not have, with the
+user's approval), and the `question` extension.
 
 **The system prompt says so.** The extension adds a `codemode` section to the
 structured system prompt:
 
-> Use the codemode tool for all tool work. Do not call tools directly.
-> - Never call a tool directly. Write one codemode script per step instead: it runs the calls (independent ones with `Promise.allSettled`), chains them, and returns only the part you need.
-> - A direct tool call is a mistake, not a shortcut: even a single step belongs in a script.
-> - The script output is what reaches you, so filter large results inside the script instead of pulling everything into the conversation.
+> Do all tool work through the codemode tool: one script per step, independent calls in
+> parallel with `Promise.allSettled`, and large results filtered inside the script so only
+> what you need reaches your context.
 
-The tool's own description says the same (see section 9).
+In `only` mode the model cannot make a direct call anyway (the tools are not
+declared), so the section only carries the script habits that still matter.
 
-## 7. agent-mode — system-prompt templates at session/compaction boundaries
+## 6. agent-mode — the token maxxing boost
 
-`agent-mode.ts` asks which system prompt the main agent should use:
+`agent-mode.ts` implements an opt-in **boost**, not a mode you pick from a list.
+It is off by default and toggled with `/tokenmaxxing`. While on, a short preset
+tells the main agent to delegate general work to subagents and keep its own
+context clean; while off, pi behaves normally.
 
-| Mode | Behavior |
-|---|---|
-| **TOKEN MAXING** | The main agent decomposes the request, dispatches subagents with narrow scopes, requires patches under `/tmp/pi-patches/<name>/`, reviews every diff, and merges only reviewed work. It must not explore or implement on its own. |
-| **SINGLE AGENT** | pi's normal system prompt, unchanged. |
+**The preset is three short rules.** It does not restate tool habits — those
+live in the tools' own prompt guidance (codemode scripts, background jobs,
+subagent usage) — it only says:
 
-**The preset adapts to the session's tools.** It is assembled at run time from
-the active tool set, so it never names a tool the session cannot reach:
+1. Use subagents for general tasks; delegate instead of doing it yourself.
+2. Spawn independent subagents in parallel, each with a unique name, a clear
+   task, and the files it may touch.
+3. Stay in charge: check what each subagent produced and integrate or correct
+   it.
 
-- **codemode is the main agent's only tool path.** All of its own work goes
-  through one codemode script per step — chaining calls and filtering their
-  output — so diffs, test logs and file contents never flood the main context.
-  It reviews a patch through a script that returns only the hunks it has to
-  judge, and it never calls `read`, `bash`, `edit` or `write` directly.
-- **Long commands run as background jobs.** Builds, test suites and other slow
-  commands go through `bgjob_start`; the completion calls the agent back with
-  the exit code and the output tail, so the main agent never blocks or polls.
-- Without codemode (or without the bgjobs extension) those rules are simply
-  left out, and the preset falls back to the direct-tool wording.
+The boost is stored as a `token-maxxing` custom session entry, so it follows the
+active branch and is restored silently on resume/reload. It is **kept across
+compaction** — only an explicit toggle changes it.
 
-The picker appears when a new session starts (`startup`, `/new`, or fork) and
-after every compaction (manual, threshold, or overflow recovery). Resuming a
-session restores the persisted choice without asking. The choice is stored as
-an `agent-mode` custom session entry, so it follows the active branch.
+**The indicator sits beside the thinking effort.** While the boost is on, the
+extension replaces the footer with one that appends an animated **rainbow**
+`token maxxing` right after the model's `model • thinking-level` readout (e.g.
+`ox-alpha-free • high • token maxxing`). The rest of the footer (cwd line, usage
+/ cost / context stats, extension statuses) is preserved. While off, pi's
+default footer is used unchanged.
 
 Commands:
 
 ```text
-/mode                    # picker
-/mode token-maxing       # alias: tokenmax, token, max, tm
-/mode single-agent       # alias: single, agent, normal, sa
-/mode status
+/tokenmaxxing            # toggle the boost
+/tokenmaxxing on|off     # set it explicitly
+/tokenmaxxing status     # show whether it is on
 ```
 
-The footer shows `mode:token-maxing` or `mode:single`.
-
-## 8. tool-loadout — per-session tool selection without cache churn
-
-`tool-loadout.ts` opens a checklist at the start of each new session (startup,
-`/new`, or fork), just like the agent-mode picker. Enter applies the checked
-set; Escape keeps the restored/default set. Resuming or reloading a session
-restores the persisted choice without asking. The loadout is **fixed on the
-first turn** and then locked; `/tools` reopens it after a compaction (or start a
-new session to change it).
-
-**The selection is remembered across sessions.** Every choice is also written to
-`~/.pi/agent/tool-loadout.json`, so the next session starts from the last
-selection instead of the default tool set (the checklist opens with it
-pre-checked). `codemode` is not part of the selection: it is always active and
-is left out of the checklist and of the remembered list.
-
-**Selection unit.** Core tools (`read`, `bash`, `edit`, `write`, `grep`,
-`find`, `ls`, `powershell`) toggle one by one — turning off `write` while
-keeping `read` is a normal wish. Everything an **extension** registers is one
-unit: the browser tools, the subagent management tools and pi's built-in
-`codemode` / `tool_search` extensions are enabled or disabled as a whole,
-because half an extension is rarely useful. The unit id is the extension's file
-path, so a new tool added to an extension joins the unit automatically.
-
-An extension can declare **named registries** with a tool `namespace`; each
-becomes its own unit (`<path>#<namespace>`), and selecting it also selects the
-extension's base unit, which holds the shared tools. The subagent extension uses
-this for its backends: `subagent` (management tools), `subagent-pi`
-(`subagent_spawn`), and `subagent-opencode` (`subagent_spawn_opencode`). In a
-session that only uses OpenCode, check `subagent` + `subagent-opencode` and the
-pi spawn tool is never declared (and vice versa) — so you pay for one backend's
-tool schema, not both.
-
-```text
-/tools                         # interactive checklist
-/tools read,bash,edit          # replace the selection with these
-/tools +subagent-opencode      # add a registry (also enables its base unit)
-/tools -write                  # remove a unit (or a single core tool)
-/tools all | none              # every unit / only codemode (always on)
-/tools show                    # current selection, lock state, available units
-```
-
-Every mutating `/tools` call is refused while the loadout is locked (the status
-line shows a lock glyph). `/tools show` always works.
-
-Note: `codemode` does not bypass the loadout. A script can only call tools
-that are callable — a `direct` tool must be active. With `codemode` alone the
-sandbox has no `tools.read`/`tools.bash` (only MCP tools with `codemode`
-exposure stay reachable).
-
-**Fixed on the first turn, no injected messages.** The selection is applied
-before the first run and then locked. That run builds its system prompt from the
-selected tools (pi renders them into the prompt's `<tools>` section), so the
-loadout is already in the system prompt — the extension **never injects a
-loadout message and never returns a replacement `systemPrompt`**. Changing tools
-mid-session would churn the cached prompt prefix, so it is refused until the
-next compaction; after a compaction the prompt is rebuilt anyway and `/tools`
-is allowed again for the rest of that session. `pi.setActiveTools()` records the
-change as a system-prompt *patch* (`toolsAdded` / `toolsRemoved`), so the
-existing cached prefix is preserved. The selected set is persisted per session
-branch and re-applied before every run.
-
-## 9. codemode prompt patch — prefer codemode over single tool calls
+## 7. codemode prompt patch — shared prompt-cache key for subagent batches
 
 `tools/patch-codemode-prompt.mjs` edits the installed pi package so the
-codemode tool's own prompt tells the model to prefer codemode over one tool
-call at a time:
+provider prompt-cache key can be overridden with `PI_PROMPT_CACHE_KEY`. pi
+derives that key from the session id, so every subagent would land in its own
+cache slot; the subagent extension passes one shared key per batch instead
+(see section 1), letting a batch reuse a single cached prefix.
 
-- the tool description (what the model reads when it picks a tool) gains
-  *"Prefer this tool over separate tool calls: put the steps of a task into one
-  script and return only the part you need."*
-- the codemode system-prompt guideline gains the same preference.
-
-It also patches the provider adapters (`@earendil-works/pi-ai` and pi's
-bundled copies) so the prompt-cache key can be overridden with
-`PI_PROMPT_CACHE_KEY`. pi derives that key from the session id, so every
-subagent would land in its own cache slot; the subagent extension passes one
-shared key per batch instead (see section 1).
-
-Both copies are patched: `dist/extensions/codemode/tool.js` and the bundled
-CLI chunk. pi is installed globally, so an update overwrites the patch — rerun
-the script afterwards:
+pi is installed globally, so an update overwrites the patch — rerun the script
+afterwards:
 
 ```bash
 node tools/patch-codemode-prompt.mjs            # apply (idempotent)
@@ -481,7 +350,11 @@ node tools/patch-codemode-prompt.mjs --revert   # undo
 The script finds the package through the `pi` binary on `PATH`, or takes an
 explicit package directory as its first argument.
 
-## 10. system-prompt-view — see the live system prompt
+(An earlier revision also patched the codemode tool prompt to prefer codemode
+over single tool calls. That was dropped: with `codemode.mode: "only"` the
+model has no direct tool calls to prefer anything over.)
+
+## 8. system-prompt-view — see the live system prompt
 
 `system-prompt-view.ts` shows the system prompt the agent is actually running
 with, as gray text above the editor, together with an approximate token count
@@ -498,7 +371,7 @@ The prompt is refreshed before every run, so the widget always matches the next
 request. The widget shows a short preview (first lines); `/system full` writes
 the complete prompt to `/tmp/pi-system-prompt-<timestamp>.md`.
 
-## 11. web-search — search and fetch the live web
+## 9. web-search — search and fetch the live web
 
 `web-search.ts` registers two tools backed by the same providers:
 
@@ -529,7 +402,7 @@ the complete prompt to `/tmp/pi-system-prompt-<timestamp>.md`.
 The pinned provider is stored in `~/.pi/agent/web-search.json`; `auto` (the
 default) uses the first provider with a key, deepseek before exa.
 
-## 12. pi-docs-section — pi docs only where they belong
+## 10. pi-docs-section — pi docs only where they belong
 
 pi's system prompt always carries a `<docs>` section pointing at pi's own
 documentation (README, `docs/`, `examples/`). In an ordinary project that is
@@ -557,11 +430,9 @@ bring the docs section back. They now contribute structured parts instead:
 
 | Extension | Contribution |
 |---|---|
-| `bash-timeout` | a rule in the `rules` section (`systemPromptOptions.promptGuidelines`) |
-| `agent-tasks` | a `task_board` section |
-| `agent-mode` | a `token_maxing` section |
+| `agent-mode` | a `token_maxxing` section |
 
-## 13. bgjobs — background jobs that call back
+## 11. bgjobs — background jobs that call back
 
 `bgjobs/` runs shell commands in the background and **calls the agent back**
 when they finish: the completion arrives as a real user message with the exit
@@ -609,6 +480,28 @@ Key behaviors:
 - **Safety nets** — an optional `timeout` kills a job that never ends
   (`timed out after 60s`), and `bgjob_kill` stops a whole process group.
 
+## 12. tool-permission — tool loading asks the user
+
+`tool-permission.ts` registers a tool named `tool_search`, which **replaces
+pi's built-in** one (pi swaps a registered tool for the built-in of the same
+name). Because of that swap, the built-in `tool-search` extension must be
+disabled so only this one loads — add `"extensions": ["-builtin:tool-search"]`
+to `~/.pi/agent/settings.json`. (Codemode's `searchTools()` is unaffected: it
+imports the BM25 ranker directly, not through the extension.) The discovery job
+is the same — find tools the session does not have and load them — but loading
+now goes through the user:
+
+- The search scores the tool catalog (name + description) against the query.
+- Matches the session can already reach (active tools, or tools callable from
+  codemode scripts) are reported without asking.
+- Every other match triggers a **confirmation** listing the tools and their
+  descriptions; only approved ones are activated, recorded in the transcript
+  like any other tool change.
+- If the user declines, the result tells the agent not to retry and to find
+  another way.
+- Outside the TUI (print/rpc, subagents) there is no one to ask, so matches
+  load automatically — the built-in behavior.
+
 ## Environment variables
 
 | Variable | Effect |
@@ -619,15 +512,12 @@ Key behaviors:
 | `DEEPSEEK_API_KEY` | Key for the DeepSeek Search & Fetch API (falls back to the configured `deepseek` provider) |
 | `EXA_API_KEY` | Key for the EXA search and contents APIs |
 | `PI_DOCS_SECTION` | `always`/`never`/`auto` — when to include pi's docs section in the system prompt |
-| `PI_SUBAGENT_DEPTH` / `PI_SUBAGENT_ID` / `PI_SUBAGENT_SCOPE` / `PI_TASK_BASE` | Set on subagent processes (depth guard, browser session id, edit scope, shared task board) |
+| `PI_SUBAGENT_DEPTH` / `PI_SUBAGENT_ID` / `PI_SUBAGENT_SCOPE` | Set on subagent processes (depth guard, browser session id, edit scope) |
 | `PI_SUBAGENT_MAX_SUBAGENTS` | Override the pi subagent concurrency limit (default `4`; `0` disables pi subagents) |
-| `PI_SUBAGENT_MAX_OPENCODE_SUBAGENTS` | Override the opencode subagent concurrency limit (default `2`, independent pool; `0` disables opencode subagents) |
 | `PI_SUBAGENT_SCOPE_BLOCK_TMP` | `1` = block scoped subagents from writing to the temp dir (default: allowed) |
 | `PI_SUBAGENT_TOOLS_SET` | Set by the parent when a subagent has an explicit tools list; skips default `codemode` activation in the child |
 | `PI_CACHE_RETENTION` | Prompt-cache retention for child processes: the harness sets `long` so a batch's shared prefix stays cached |
-| `PI_PROMPT_CACHE_KEY` | Prompt-cache key for child processes: the harness sets one key per main session so a batch shares a cache slot (needs the patch from section 9) |
-| `PI_OPENCODE_BIN` | Path to the `opencode` CLI for opencode-backed subagents (default: `opencode` on `PATH`) |
-| `PI_TASK_DIR` | Task-board root (default `/tmp`) |
+| `PI_PROMPT_CACHE_KEY` | Prompt-cache key for child processes: the harness sets one key per main session so a batch shares a cache slot (needs the patch from section 7) |
 | `PI_BGJOBS_DIR` | Root directory for background-job state and result logs (default `<tmp>/pi-bgjobs`) |
 | `PI_PLAYWRIGHT_IMPORT` | Absolute path to a playwright entry file (override) |
 | `PI_BROWSER_DAEMON_FILE` | Absolute path to `browser-server.mjs` |

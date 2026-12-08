@@ -3,7 +3,7 @@
  *
  * Behavior contract:
  *  - Every change saves immediately (no Ctrl+S); the footer flashes "✓ saved".
- *  - While a submenu (model picker, thinking picker, opencode picker) is open,
+ *  - While a submenu (model picker, thinking picker) is open,
  *    ALL input is routed to the SettingsList (which delegates it to the open
  *    submenu) — the panel must not intercept keys, or the picker breaks.
  *  - The active row is read from SettingsList's real selection, never tracked
@@ -28,24 +28,21 @@ import {
 	type TUI,
 } from "@earendil-works/pi-tui";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { OPENCODE_DEFAULT_EFFORT } from "../backends/opencode.ts";
 import {
 	configFile,
 	formatToolList,
 	getMaxAutoResumes,
-	getMaxOpencodeSubagents,
 	getMaxSubagents,
 	loadConfig,
 	parseToolList,
 	saveConfig,
 } from "../config.ts";
-import { DEFAULT_OPENCODE_MODEL, SETTINGS_MAX_VISIBLE } from "../constants.ts";
+import { SETTINGS_MAX_VISIBLE } from "../constants.ts";
 import { THINKING_LEVEL_DESCRIPTIONS, isThinkingLevel, supportedThinkingLevels } from "../models.ts";
 import { countRunningSubagents } from "../records.ts";
 import type { SubagentConfig } from "../types.ts";
 import { ListPickerComponent, type UiTheme } from "./list-picker.ts";
 import { makeModelSelector } from "./model-selector.ts";
-import { OpencodePickerComponent, type OpencodeChoice } from "./opencode-picker.ts";
 import { initialSubagentToolUnits, listSubagentToolUnits } from "../tool-options.ts";
 import { ToolUnitChecklist, toolsOfUnits } from "../tool-groups.ts";
 
@@ -62,11 +59,10 @@ function notifyConfigSummary(ctx: ExtensionCommandContext): void {
 	const cfg = loadConfig();
 	const sessionModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "(none)";
 	ctx.ui.notify(
-		`spawn tools: subagent_spawn = pi · subagent_spawn_opencode = OpenCode (enable one with /tools) · model: ${cfg.model ?? "(inherit)"} (session: ${sessionModel})\n` +
+		`model: ${cfg.model ?? "(inherit)"} (session: ${sessionModel})\n` +
 			`thinking level: ${cfg.thinkingLevel ?? "(model default)"}\n` +
-			`opencode model: ${cfg.opencodeModel ?? DEFAULT_OPENCODE_MODEL}${cfg.opencodeEffort && cfg.opencodeEffort !== OPENCODE_DEFAULT_EFFORT ? ` · effort: ${cfg.opencodeEffort}` : ""}\n` +
 			`tools: ${cfg.tools ?? "(inherit child defaults)"}\n` +
-			`maxSubagents: ${formatPoolLimit(getMaxSubagents())} (pi running ${countRunningSubagents("pi")}) · maxOpencodeSubagents: ${formatPoolLimit(getMaxOpencodeSubagents())} (opencode running ${countRunningSubagents("opencode")})\n` +
+			`maxSubagents: ${formatPoolLimit(getMaxSubagents())} (running ${countRunningSubagents()})\n` +
 			`scope: ${cfg.scope ? (Array.isArray(cfg.scope) ? cfg.scope.join(", ") : cfg.scope) : "(none)"} · allowTmp: ${cfg.allowTmp === false ? "no" : "yes"}\n` +
 			`autoResume: ${cfg.autoResume === false ? "no" : "yes"} (limit ${getMaxAutoResumes()})\n` +
 			`file: ${configFile()}`,
@@ -97,11 +93,6 @@ export async function showSubagentConfigUi(pi: ExtensionAPI, ctx: ExtensionComma
 				effective: () => draft.maxSubagents ?? getMaxSubagents(),
 				set: (n) => (draft.maxSubagents = n),
 			},
-			maxOpencodeSubagents: {
-				min: 0,
-				effective: () => draft.maxOpencodeSubagents ?? getMaxOpencodeSubagents(),
-				set: (n) => (draft.maxOpencodeSubagents = n),
-			},
 			maxAutoResumes: {
 				min: 0,
 				effective: () => draft.maxAutoResumes ?? getMaxAutoResumes(),
@@ -110,16 +101,9 @@ export async function showSubagentConfigUi(pi: ExtensionAPI, ctx: ExtensionComma
 		};
 		const numericValue = (id: string) => String(numericSpecs[id].effective());
 		const maxSubagentsValue = () => numericValue("maxSubagents");
-		const maxOpencodeValue = () => numericValue("maxOpencodeSubagents");
 		const maxAutoResumesValue = () => numericValue("maxAutoResumes");
 		const modelValue = () => draft.model ?? `inherit (${sessionModelText})`;
 		const thinkingValue = () => draft.thinkingLevel ?? "default (model)";
-		const opencodeValue = () => {
-			const model = draft.opencodeModel ?? DEFAULT_OPENCODE_MODEL;
-			const effort =
-				draft.opencodeEffort && draft.opencodeEffort !== OPENCODE_DEFAULT_EFFORT ? draft.opencodeEffort : undefined;
-			return effort ? `${model} · ${effort}` : model;
-		};
 		const toolsValue = () => {
 			const names = parseToolList(draft.tools);
 			if (names.length === 0) return "inherit (child defaults)";
@@ -199,29 +183,6 @@ export async function showSubagentConfigUi(pi: ExtensionAPI, ctx: ExtensionComma
 				},
 			},
 			{
-				id: "opencode",
-				label: "OpenCode model",
-				description:
-					"Model and effort used when the backend runs on the OpenCode CLI. Enter to pick (probes the opencode CLI for models and effort variants).",
-				currentValue: opencodeValue(),
-				submenu: (_current, subDone) =>
-					new OpencodePickerComponent({
-						theme,
-						initialModel: draft.opencodeModel ?? DEFAULT_OPENCODE_MODEL,
-						initialEffort: draft.opencodeEffort,
-						onDone: (choice: OpencodeChoice | undefined) => {
-							if (!choice) {
-								subDone(undefined);
-								return;
-							}
-							draft.opencodeModel = choice.model;
-							draft.opencodeEffort = choice.effort;
-							autoSave();
-							subDone(choice.effort ? `${choice.model} · ${choice.effort}` : choice.model);
-						},
-					}),
-			},
-			{
 				id: "tools",
 				label: "Subagent tools",
 				description:
@@ -248,15 +209,8 @@ export async function showSubagentConfigUi(pi: ExtensionAPI, ctx: ExtensionComma
 				id: "maxSubagents",
 				label: "Concurrent subagents",
 				description:
-					"Maximum pi-backed subagents running at once; 0 disables pi subagents. Type a number directly, then Enter.",
+					"Maximum subagents running at once; 0 disables spawning. Type a number directly, then Enter.",
 				currentValue: maxSubagentsValue(),
-			},
-			{
-				id: "maxOpencodeSubagents",
-				label: "OpenCode subagents",
-				description:
-					"Maximum opencode-backed subagents running at once; 0 disables opencode subagents. An independent pool, on top of the pi limit above. Type a number directly, then Enter.",
-				currentValue: maxOpencodeValue(),
 			},
 			{
 				id: "cwd",
@@ -310,7 +264,7 @@ export async function showSubagentConfigUi(pi: ExtensionAPI, ctx: ExtensionComma
 			SETTINGS_MAX_VISIBLE,
 			getSettingsListTheme(),
 			(id, newValue) => {
-				// Submenu rows (`model`, `thinking`, `opencode`) mutate the draft inside
+				// Submenu rows (`model`, `thinking`) mutate the draft inside
 				// their submenu callbacks; their onChange is a no-op here.
 				if (id === "allowTmp") {
 					draft.allowTmp = newValue === "yes";

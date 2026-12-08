@@ -1,6 +1,6 @@
 /**
- * The pi backend: spawn a subagent as a separate `pi --mode rpc` process and
- * drive it over pi's RPC protocol (newline-delimited JSON on stdio).
+ * Spawn a subagent as a separate `pi --mode rpc` process and drive it over
+ * pi's RPC protocol (newline-delimited JSON on stdio).
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -49,7 +49,6 @@ export async function spawnSubagentProcess(
 	signal: AbortSignal | undefined,
 	onUpdate?: (text: string) => void,
 	onBubble?: (bubble: { text: string }) => void,
-	taskBase?: string,
 ): Promise<SpawnedProcess> {
 	const args: string[] = ["--mode", "rpc", "--session", sessionFileForRecord(rec)];
 	if (rec.model) args.push("--model", rec.model);
@@ -120,7 +119,6 @@ export async function spawnSubagentProcess(
 		env.PI_CACHE_RETENTION = env.PI_CACHE_RETENTION ?? "long";
 		const cacheKey = promptCacheKey();
 		if (cacheKey) env.PI_PROMPT_CACHE_KEY = cacheKey;
-		if (taskBase) env.PI_TASK_BASE = taskBase;
 		if (rec.allowTmp === false) env.PI_SUBAGENT_SCOPE_BLOCK_TMP = "1";
 		proc = spawn(invocation.command, invocation.args, {
 			cwd: rec.cwd,

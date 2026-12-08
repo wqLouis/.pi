@@ -1,7 +1,7 @@
 /**
  * A small reusable list picker with fuzzy filtering, built on pi-tui's
  * SelectList + Input. Used as the submenu component for the thinking-level,
- * opencode-model, and opencode-effort settings rows.
+ * settings rows.
  */
 
 import {

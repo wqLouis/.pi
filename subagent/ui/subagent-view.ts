@@ -4,9 +4,7 @@
  * Renders a subagent's session with the same components the main chat uses
  * (markdown user/assistant messages, tool call cards, compaction summaries)
  * inside a centered overlay, and polls the session file while the subagent
- * runs so new messages appear live. OpenCode-backed subagents have no local
- * session file, so their streamed CLI output (plus the last recorded output
- * for older records) is shown instead.
+ * runs so new messages appear live.
  */
 
 import * as fs from "node:fs";
@@ -33,10 +31,9 @@ import {
 	type Component,
 	type TUI,
 } from "@earendil-works/pi-tui";
-import { backendOf } from "../models.ts";
 import { findRecordByName, listRecords, loadRecord, readTranscript, recordLabel } from "../records.ts";
-import { getLiveOutput, sessionFileForRecord } from "../state.ts";
-import type { SubagentBackend, SubagentRecord } from "../types.ts";
+import { sessionFileForRecord } from "../state.ts";
+import type { SubagentRecord } from "../types.ts";
 import { extractText, firstLine, formatUsage } from "../usage.ts";
 import { ListPickerComponent } from "./list-picker.ts";
 
@@ -84,12 +81,9 @@ export class SubagentViewComponent implements Component {
 	private readonly markdownTheme = getMarkdownTheme();
 	private readonly transcript = new Container();
 	private readonly file: string;
-	private readonly backend: SubagentBackend;
 	private readonly toolComponents: ToolExecutionComponent[] = [];
 	private readonly assistantComponents: AssistantMessageComponent[] = [];
 	private readonly pendingTools = new Map<string, ToolExecutionComponent>();
-	private liveMarkdown: Markdown | undefined;
-	private lastLive = "";
 	private filePos = 0;
 	private leftover = "";
 	private scrollTop = 0;
@@ -105,7 +99,6 @@ export class SubagentViewComponent implements Component {
 		this.tui = opts.tui;
 		this.theme = opts.theme;
 		this.done = opts.done;
-		this.backend = backendOf(opts.rec);
 		this.file = sessionFileForRecord(opts.rec);
 		this.follow = opts.rec.status === "running";
 		this.refresh(true);
@@ -136,7 +129,7 @@ export class SubagentViewComponent implements Component {
 		} catch {
 			// Keep the last known record.
 		}
-		changed = this.backend === "opencode" ? this.pullOpencode() || changed : this.pullSessionFile() || changed;
+		changed = this.pullSessionFile() || changed;
 		if (changed && !initial) {
 			this.changedAt = Date.now();
 			this.tui.requestRender?.();
@@ -178,28 +171,6 @@ export class SubagentViewComponent implements Component {
 			if (this.ingest(line)) rendered++;
 		}
 		return rendered > 0;
-	}
-
-	/** Show the streamed opencode output (or the last recorded output for old records). */
-	private pullOpencode(): boolean {
-		const live = getLiveOutput(this.rec.id);
-		const text =
-			this.rec.status === "running" ? live || this.rec.lastOutput || "" : this.rec.lastOutput || live || "";
-		const first = this.liveMarkdown === undefined;
-		if (!first && text === this.lastLive) return false;
-		this.lastLive = text;
-		const body = text || "_(waiting for output…)_";
-		if (first) {
-			this.transcript.addChild(
-				new Text(this.theme.fg("dim", "  OpenCode session — live output streamed from the CLI."), 0, 0),
-			);
-			this.transcript.addChild(new Text("", 0, 0));
-			this.liveMarkdown = new Markdown(body, 1, 0, this.markdownTheme);
-			this.transcript.addChild(this.liveMarkdown);
-		} else {
-			this.liveMarkdown!.setText(body);
-		}
-		return true;
 	}
 
 	// --- transcript rendering ------------------------------------------
@@ -332,18 +303,10 @@ export class SubagentViewComponent implements Component {
 
 	private headerLines(width: number): string[] {
 		const rec = this.rec;
-		const backend = this.backend === "opencode" ? "opencode" : "pi";
-		const mode =
-			backend === "opencode"
-				? rec.opencodeEffort
-					? `effort ${rec.opencodeEffort}`
-					: "default effort"
-				: rec.thinkingLevel
-					? `thinking ${rec.thinkingLevel}`
-					: "default thinking";
+		const mode = rec.thinkingLevel ? `thinking ${rec.thinkingLevel}` : "default thinking";
 		const model = rec.model ?? "(session model)";
 		const line1 = truncateToWidth(
-			` ${this.theme.bold(rec.name)} ${this.theme.fg(statusColor(rec.status), `[${rec.status}]`)} · ${backend} · ${model} · ${mode}`,
+			` ${this.theme.bold(rec.name)} ${this.theme.fg(statusColor(rec.status), `[${rec.status}]`)} · ${model} · ${mode}`,
 			width,
 		);
 
@@ -493,7 +456,7 @@ export async function showSubagentView(ctx: ExtensionCommandContext, name?: stri
 
 	if (ctx.mode !== "tui") {
 		const text =
-			rec.backend === "opencode" ? rec.lastOutput : readTranscript(rec.id) || rec.lastOutput || "(no output yet)";
+			readTranscript(rec.id) || rec.lastOutput || "(no output yet)";
 		ctx.ui.notify(`${recordLabel(rec)} [${rec.status}] · ${rec.model ?? "session model"}\n${text.slice(0, 800)}`, "info");
 		return;
 	}

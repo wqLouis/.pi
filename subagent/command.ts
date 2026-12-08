@@ -5,15 +5,8 @@
 
 import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import {
-	formatToolList,
-	getMaxOpencodeSubagents,
-	getMaxSubagents,
-	loadConfig,
-	parseToolList,
-	saveConfig,
-} from "./config.ts";
-import { isOpencodeCliModel, isOpencodeModel, isThinkingLevel } from "./models.ts";
+import { formatToolList, getMaxSubagents, loadConfig, parseToolList, saveConfig } from "./config.ts";
+import { isThinkingLevel } from "./models.ts";
 import {
 	countRunningSubagents,
 	findRecordByName,
@@ -35,8 +28,6 @@ import { firstLine } from "./usage.ts";
 
 function findExactModel(ctx: ExtensionCommandContext, arg: string): string | undefined {
 	const q = arg.trim().toLowerCase();
-	// OpenCode model ids are not in pi's registry, so accept them verbatim.
-	if (isOpencodeModel(q)) return arg.trim();
 	try {
 		for (const m of ctx.modelRegistry.getAll()) {
 			if (`${m.provider}/${m.id}`.toLowerCase() === q) return `${m.provider}/${m.id}`;
@@ -67,12 +58,12 @@ function listAllRecords(): SubagentRecord[] {
 }
 
 const CONFIG_USAGE =
-	"Usage: /subagent config [maxSubagents <n|0> | maxOpencodeSubagents <n|0> | autoResume yes|no | maxAutoResumes <n> | scope <path> | allowTmp yes|no | autoPrefill yes|no | opencodeModel <id> | opencodeEffort <variant|default> | thinkingLevel <level|default> | tools <names|all|reset>] — no args opens the settings panel. A pool limit of 0 disables that pool. The backend is chosen by which spawn tool is enabled (subagent_spawn = pi, subagent_spawn_opencode = OpenCode), not by this config.";
+	"Usage: /subagent config [maxSubagents <n|0> | autoResume yes|no | maxAutoResumes <n> | scope <path> | allowTmp yes|no | autoPrefill yes|no | thinkingLevel <level|default> | tools <names|all|reset>] — no args opens the settings panel. A limit of 0 disables spawning.";
 
 export function registerSubagentCommand(pi: ExtensionAPI): void {
 	pi.registerCommand("subagent", {
 		description:
-			"Manage subagents: /subagent list | view [name] | result <name> | interrupt <name> <msg> | scope <name> <path|none> | forget <name> | model [provider/id] | config (agents spawn subagents via the enabled spawn tool: subagent_spawn = pi, subagent_spawn_opencode = OpenCode)",
+			"Manage subagents: /subagent list | view [name] | result <name> | interrupt <name> <msg> | scope <name> <path|none> | forget <name> | model [provider/id] | config (agents delegate work via the subagent_spawn tool)",
 		handler: async (args, ctx) => {
 			const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
 			const first = parts[0];
@@ -82,13 +73,6 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 				const modelArg = parts[1];
 
 				const setModel = (label: string) => {
-					// An OpenCode-CLI model is that backend's model; pi models stay pi's.
-					if (isOpencodeCliModel(label)) {
-						cfg.opencodeModel = label;
-						saveConfig(cfg);
-						ctx.ui.notify(`OpenCode subagent model set to ${label}.`, "info");
-						return;
-					}
 					cfg.model = label;
 					saveConfig(cfg);
 					ctx.ui.notify(`Subagent model set to ${label}.`, "info");
@@ -115,7 +99,7 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 			if (first === "config") {
 				const cfg = loadConfig();
 				const key = parts[1];
-				if (key === "maxSubagents" || key === "maxOpencodeSubagents" || key === "maxAutoResumes") {
+				if (key === "maxSubagents" || key === "maxAutoResumes") {
 					const val = Number(parts[2]);
 					if (!Number.isFinite(val) || val < 0) {
 						ctx.ui.notify(`Usage: /subagent config ${key} <non-negative integer>`, "info");
@@ -167,28 +151,6 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 					cfg[key] = v === "yes";
 					saveConfig(cfg);
 					ctx.ui.notify(`${key} set to ${cfg[key] ? "yes" : "no"}.`, "info");
-					return;
-				}
-				if (key === "opencodeModel") {
-					const v = parts.slice(2).join(" ").trim();
-					if (!v) {
-						ctx.ui.notify("Usage: /subagent config opencodeModel <opencode/provider-model>", "info");
-						return;
-					}
-					cfg.opencodeModel = v;
-					saveConfig(cfg);
-					ctx.ui.notify(`OpenCode model set to ${v}.`, "info");
-					return;
-				}
-				if (key === "opencodeEffort") {
-					const v = parts.slice(2).join(" ").trim();
-					if (!v) {
-						ctx.ui.notify("Usage: /subagent config opencodeEffort <variant|default>", "info");
-						return;
-					}
-					cfg.opencodeEffort = v === "default" ? undefined : v;
-					saveConfig(cfg);
-					ctx.ui.notify(v === "default" ? "OpenCode effort reset to the model default." : `OpenCode effort set to ${v}.`, "info");
 					return;
 				}
 				if (key === "thinkingLevel") {
@@ -395,7 +357,7 @@ export function registerSubagentCommand(pi: ExtensionAPI): void {
 			if (first === "status") {
 				const records = listAllRecords();
 				ctx.ui.notify(
-					`Running — pi: ${countRunningSubagents("pi")}/${getMaxSubagents()} · opencode: ${countRunningSubagents("opencode")}/${getMaxOpencodeSubagents()} (independent pools) · total: ${records.length}`,
+					`Running: ${countRunningSubagents()}/${getMaxSubagents()} · total: ${records.length}`,
 					"info",
 				);
 				return;

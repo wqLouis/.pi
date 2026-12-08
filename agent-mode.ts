@@ -1,278 +1,336 @@
 /**
- * Agent mode — selectable system-prompt templates.
+ * Token maxxing boost — an opt-in system-prompt boost.
  *
- * At the start of a new session (and after every compaction) the user picks:
+ * OFF (default): pi's normal behaviour. ON: the main agent delegates general
+ * work to subagents and keeps its own context clean. It is a toggle, not a
+ * mode you pick from a list: `/tokenmaxxing` turns it on and off.
  *
- *  - TOKEN MAXING: the main agent only decomposes, dispatches subagents,
- *    reviews their patches from /tmp, and merges them. It must not explore or
- *    implement on its own.
- *  - SINGLE AGENT: pi's normal system prompt, unchanged.
- *
- * The choice is persisted as a custom session entry and restored on
- * resume/reload. `/mode` changes it at any time.
+ * While ON, the footer is replaced with one that shows the boost beside the
+ * model's thinking-effort readout, rendered as an animated rainbow. The
+ * state is kept across compaction and only changes on an explicit toggle.
  */
 
-import type { ExtensionAPI, ExtensionContext, SessionStartEvent, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-type AgentMode = "token-maxing" | "single-agent";
-
-const CUSTOM_TYPE = "agent-mode";
-const TOKEN_MAXING_MARKER = "## TOKEN MAXING MODE — ORCHESTRATE, REVIEW, MERGE";
-/** Section name in the structured system prompt (lowercase, per pi's rules). */
-const SECTION_NAME = "token_maxing";
-
-const MODE_LABELS: Record<AgentMode, string> = {
-	"token-maxing": "TOKEN MAXING — delegate all work to subagents; review and merge patches",
-	"single-agent": "SINGLE AGENT — normal system prompt (no extra instructions)",
-};
+const CUSTOM_TYPE = "token-maxxing";
+const SECTION_NAME = "token_maxxing";
+const MARKER = "## TOKEN MAXXING BOOST — DELEGATE";
+const BOOST_TEXT = "token maxxing";
 
 /**
- * The token-maxing preset.
- *
- * It is assembled at runtime because two of its rules depend on what the
- * session can actually reach: the codemode rules only apply when codemode is
- * active, and the background-job rule only when the bgjobs extension is
- * enabled. A preset that names a tool the session does not have is worse than
- * no preset at all.
+ * The boost preset: a short standing instruction to delegate general work to
+ * subagents and keep the main context clean. Tool-specific habits (codemode
+ * scripts, background jobs) live in the tools' own prompt guidance, so the
+ * preset does not repeat them.
  */
-export function buildTokenMaximizingPrompt(opts: { codemode: boolean; bgJobs: boolean }): string {
-	const intro = opts.codemode
-		? `You are the lead architect, reviewer, and integrator. Your context is the most
-expensive resource in the system, so you preserve it by delegating the work and
-by keeping every tool result inside a codemode script.`
-		: `You are the lead architect, reviewer, and integrator. Your context is the most
-expensive resource in the system, so you preserve it by delegating the work.`;
+export function buildTokenMaxxingPrompt(): string {
+	return `${MARKER}
 
-	const rules: string[] = [];
+You are the lead agent with the token maxxing boost active. Your context is
+the most expensive resource in the system, so you protect it by delegating.
 
-	rules.push(
-		opts.codemode
-			? `0. Check the active tool loadout first. You need \`codemode\` — it is your only
-   tool path — and the subagent tools (subagent_spawn, subagent_interrupt,
-   subagent_list, subagent_result). If any are missing, ask the user to enable
-   them with /tools before starting. The merge path (edit/write or bash +
-   git apply) is reached through codemode.`
-			: `0. Check the active tool loadout first. You need the subagent tools
-   (subagent_spawn, subagent_interrupt, subagent_list, subagent_result),
-   read, bash, and a merge path (edit/write or bash + git apply). If any are
-   missing, ask the user to enable them with /tools before starting.`,
-	);
-
-	if (opts.codemode) {
-		rules.push(`0b. Do all of your own tool work through the \`codemode\` tool: one script per
-   step, chaining the calls and filtering their output, so diffs, test logs and
-   file contents never flood your context. Never call read, bash, edit or write
-   directly — a direct tool call is a mistake, not a shortcut.`);
-		rules.push(`0c. Review a patch through a codemode script that returns only the hunks you
-   need to judge, and keep the raw diff in the script instead of in your
-   context.`);
-	}
-
-	if (opts.bgJobs) {
-		rules.push(`0d. Start long builds, test suites and other slow commands with
-   \`bgjob_start\` instead of a blocking bash call: the completion calls you back
-   with the exit code and the output tail, so you never wait or poll.`);
-	}
-
-	rules.push(`1. Never perform open-ended investigation or implementation yourself. Delegate
-   every exploration, edit, and fix to subagents with \`subagent_spawn\`.`);
-
-	rules.push(
-		opts.codemode
-			? `2. You may reach \`read\` and \`bash\` (through codemode) only to review diffs,
-   inspect git state, apply patches, and run tests/builds. If you catch
-   yourself exploring or writing production code, stop and delegate it.`
-			: `2. You may use \`read\` and \`bash\` only to review diffs, inspect git state,
-   apply patches, and run tests/builds. If you catch yourself exploring or
-   writing production code, stop and delegate it.`,
-	);
-
-	rules.push(`3. Split the request into small, independent work packets. Spawn independent
-   packets in parallel. Give every subagent a unique name, an exact scope,
-   acceptance criteria, and the files it may touch. Use the spawn \`scope\` so
-   subagents cannot collide.`);
-
-	rules.push(`4. Subagents must hand off patches, not edit the main tree. Require each one to
-   write its diff under \`/tmp/pi-patches/<name>/\` (for example
-   \`git diff > /tmp/pi-patches/<name>/patch.diff\`) and to report:
-   patch path, changed files, tests run, risks, and anything left undone.
-   If a subagent genuinely must write in-tree, give it an isolated worktree or
-   copy of the repository.`);
-
-	rules.push(`5. Review every patch before merging. Read the full diff and check design fit,
-   correctness, edge cases, tests, style, and scope. Reject or revise with
-   \`subagent_interrupt\` and specific instructions. Never merge unreviewed work.`);
-
-	rules.push(`6. Only you write to the main tree, and only by applying reviewed patches or
-   making small merge-conflict resolutions. Keep the architecture coherent.`);
-
-	rules.push(
-		opts.bgJobs
-			? `7. After merging, run the focused tests/build (\`bgjob_start\` for anything
-   slow). On failure, dispatch a fix subagent with the exact error output and
-   the relevant patch path. Do not debug it yourself.`
-			: `7. After merging, run the focused tests/build. On failure, dispatch a fix
-   subagent with the exact error output and the relevant patch path. Do not
-   debug it yourself.`,
-	);
-
-	rules.push(`8. Do not accept "done" without evidence: a patch path, a diff you have read,
-   and test/build output. If an output lacks a patch, ask for one before review.`);
-
-	rules.push(`9. Keep substantial multi-step work on the shared task board. Mark progress and
-   move finished items to Done.`);
-
-	return `${TOKEN_MAXING_MARKER}
-
-${intro}
-
-Hard rules:
-${rules.join("\n")}
+Rules:
+1. Use subagents for general tasks — exploration, implementation, fixes, and
+   other heavy work. Delegate instead of doing it yourself.
+2. Spawn independent subagents in parallel. Give each a unique name, a clear
+   task, and the files it may touch.
+3. Stay in charge: check what each subagent produced, and integrate or correct
+   its work when needed.
 
 The goal is maximum useful work per token of main-agent context, not maximum
 speed at the cost of quality.`;
 }
 
-const isAgentMode = (value: unknown): value is AgentMode =>
-	value === "token-maxing" || value === "single-agent";
-
-/** Subagent children have no user to answer a mode dialog (and must not recurse). */
+/** Subagent children have no user and must not recurse or restyle the footer. */
 const IS_SUBAGENT = Boolean(process.env.PI_SUBAGENT_ID) || Number(process.env.PI_SUBAGENT_DEPTH ?? "0") > 0;
 
-function readPersistedMode(ctx: ExtensionContext): AgentMode | undefined {
+function readPersistedBoost(ctx: ExtensionContext): boolean | undefined {
 	for (const entry of [...ctx.sessionManager.getBranch()].reverse()) {
 		if (entry.type !== "custom" || entry.customType !== CUSTOM_TYPE) continue;
-		const data = entry.data as { mode?: unknown } | undefined;
-		if (isAgentMode(data?.mode)) return data.mode;
+		const data = entry.data as { on?: unknown } | undefined;
+		if (typeof data?.on === "boolean") return data.on;
 	}
 	return undefined;
 }
 
-function updateStatus(ctx: ExtensionContext, mode: AgentMode | undefined): void {
-	if (ctx.mode !== "tui") return;
-	const theme: Theme = ctx.ui.theme;
-	ctx.ui.setStatus(
-		"agent-mode",
-		mode === "token-maxing" ? theme.fg("warning", "mode:token-maxing") : theme.fg("dim", "mode:single"),
-	);
+// --- animated rainbow -----------------------------------------------------
+
+const RAINBOW_INTERVAL_MS = 150;
+const RAINBOW_PHASE_STEP = 6;
+let animTimer: ReturnType<typeof setInterval> | undefined;
+let animPhase = 0;
+let animTui: { requestRender(): void } | undefined;
+
+/** 24-bit ANSI foreground for a hue (degrees), full saturation, fixed lightness. */
+function hslToAnsi(hue: number): string {
+	const l = 0.62;
+	const c = 1 - Math.abs(2 * l - 1);
+	const hp = ((((hue % 360) + 360) % 360) / 60);
+	const x = c * (1 - Math.abs((hp % 2) - 1));
+	let r = 0, g = 0, b = 0;
+	if (hp < 1) { r = c; g = x; }
+	else if (hp < 2) { r = x; g = c; }
+	else if (hp < 3) { g = c; b = x; }
+	else if (hp < 4) { g = x; b = c; }
+	else if (hp < 5) { r = x; b = c; }
+	else { r = c; b = x; }
+	const m = l - c / 2;
+	const to255 = (v: number) => Math.round((v + m) * 255);
+	return `\x1b[38;2;${to255(r)};${to255(g)};${to255(b)}m`;
+}
+
+function rainbowStatus(text: string, phase: number): string {
+	const step = 360 / Math.max(1, text.length);
+	let out = "";
+	for (let i = 0; i < text.length; i++) out += hslToAnsi(i * step + phase) + text[i];
+	return out + "\x1b[0m";
+}
+
+function stopAnim(): void {
+	if (animTimer) {
+		clearInterval(animTimer);
+		animTimer = undefined;
+	}
+	animTui = undefined;
+}
+
+function startAnim(tui: { requestRender(): void }): void {
+	stopAnim();
+	animTui = tui;
+	animTimer = setInterval(() => {
+		animPhase = (animPhase + RAINBOW_PHASE_STEP) % 360;
+		animTui?.requestRender();
+	}, RAINBOW_INTERVAL_MS);
+}
+
+// --- footer ---------------------------------------------------------------
+
+const fmtTokens = (n: number): string => (n < 1000 ? String(n) : `${(n / 1000).toFixed(1)}k`);
+
+/**
+ * Build the boost footer: the default layout (cwd line, stats line, status
+ * line) with the rainbow boost appended beside the model • thinking readout.
+ * Reads live data from ctx each render.
+ */
+function renderBoostFooter(
+	theme: { fg(color: string, text: string): string },
+	footerData: {
+		getGitBranch(): string | undefined;
+		getAvailableProviderCount(): number;
+		getExtensionStatuses(): Map<string, string>;
+	},
+	ctx: ExtensionContext,
+	width: number,
+): string[] {
+	let cwd = ctx.sessionManager.getCwd();
+	const home = process.env.HOME || process.env.USERPROFILE;
+	if (home && cwd.startsWith(home)) cwd = "~" + cwd.slice(home.length);
+	const branch = footerData.getGitBranch();
+	if (branch) cwd += ` (${branch})`;
+	const sessionName = ctx.sessionManager.getSessionName();
+	if (sessionName) cwd += ` • ${sessionName}`;
+	const pwdLine = truncateToWidth(theme.fg("dim", cwd), width, theme.fg("dim", "..."));
+
+	// Usage totals + latest cache-hit rate, mirroring the built-in footer.
+	let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0;
+	let latestCacheHitRate: number | undefined;
+	const addUsage = (u: any) => {
+		if (!u) return;
+		input += u.input || 0;
+		output += u.output || 0;
+		cacheRead += u.cacheRead || 0;
+		cacheWrite += u.cacheWrite || 0;
+		cost += u.cost?.total || 0;
+	};
+	for (const entry of ctx.sessionManager.getEntries() as any[]) {
+		if (entry.type === "usage") addUsage(entry.usage);
+		else if (entry.type === "message" && entry.message?.role === "assistant") {
+			addUsage(entry.message.usage);
+			const m = entry.message.usage;
+			const promptTokens = (m?.input || 0) + (m?.cacheRead || 0) + (m?.cacheWrite || 0);
+			latestCacheHitRate = promptTokens > 0 ? ((m?.cacheRead || 0) / promptTokens) * 100 : undefined;
+		} else if (entry.type === "message" && entry.message?.role === "toolResult") addUsage(entry.message.usage);
+		else if ((entry.type === "branch_summary" || entry.type === "compaction")) addUsage(entry.usage);
+	}
+
+	const statsParts: string[] = [];
+	if (input) statsParts.push(`↑${fmtTokens(input)}`);
+	if (output) statsParts.push(`↓${fmtTokens(output)}`);
+	if (cacheRead) statsParts.push(`R${fmtTokens(cacheRead)}`);
+	if (cacheWrite) statsParts.push(`W${fmtTokens(cacheWrite)}`);
+	if ((cacheRead > 0 || cacheWrite > 0) && latestCacheHitRate !== undefined)
+		statsParts.push(`CH${latestCacheHitRate.toFixed(1)}%`);
+	if (cost) statsParts.push(`$${cost.toFixed(3)}`);
+
+	const cu = ctx.getContextUsage();
+	const contextWindow = cu?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+	const percentValue = cu?.percent ?? 0;
+	const percentStr = cu?.percent != null ? percentValue.toFixed(1) : "?";
+	let contextStr = `${percentStr}/${fmtTokens(contextWindow)}`;
+	if (percentValue > 90) contextStr = theme.fg("error", contextStr);
+	else if (percentValue > 70) contextStr = theme.fg("warning", contextStr);
+	statsParts.push(contextStr);
+	let statsLeft = statsParts.join(" ");
+
+	// Right side: model • thinking, then the rainbow boost.
+	const modelName = ctx.model?.id || "no-model";
+	let modelThinking = modelName;
+	if (ctx.model?.reasoning) {
+		const tl = ctx.thinkingLevel || "off";
+		modelThinking = tl === "off" ? `${modelName} • thinking off` : `${modelName} • ${tl}`;
+	}
+	let rightPlain = modelThinking;
+	if (footerData.getAvailableProviderCount() > 1 && ctx.model) {
+		rightPlain = `(${ctx.model.provider}) ${modelThinking}`;
+	}
+	const sep = " • ";
+	const rightVisible =
+		visibleWidth(rightPlain) + visibleWidth(sep) + visibleWidth(BOOST_TEXT);
+
+	let statsLeftW = visibleWidth(statsLeft);
+	if (statsLeftW > width) {
+		statsLeft = truncateToWidth(statsLeft, width, "...");
+		statsLeftW = visibleWidth(statsLeft);
+	}
+	const minPadding = 2;
+	let statsLine: string;
+	if (statsLeftW + minPadding + rightVisible <= width) {
+		const padding = " ".repeat(width - statsLeftW - rightVisible);
+		statsLine =
+			theme.fg("dim", statsLeft) +
+			padding +
+			theme.fg("dim", rightPlain) +
+			theme.fg("dim", sep) +
+			rainbowStatus(BOOST_TEXT, animPhase);
+	} else {
+		// Too wide: drop the boost and truncate the plain right side.
+		const availableForRight = width - statsLeftW - minPadding;
+		const truncatedRight = availableForRight > 0 ? truncateToWidth(rightPlain, availableForRight, "") : "";
+		const truncatedRightW = visibleWidth(truncatedRight);
+		const padding = " ".repeat(Math.max(0, width - statsLeftW - truncatedRightW));
+		statsLine = theme.fg("dim", statsLeft) + padding + theme.fg("dim", truncatedRight);
+	}
+
+	const lines = [pwdLine, statsLine];
+	const statuses = footerData.getExtensionStatuses();
+	if (statuses.size > 0) {
+		const joined = Array.from(statuses.entries())
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([, text]) => text)
+			.join(" ");
+		lines.push(truncateToWidth(joined, width, theme.fg("dim", "...")));
+	}
+	return lines;
 }
 
 export default function (pi: ExtensionAPI) {
-	let mode: AgentMode | undefined;
+	let boostOn = false;
 
-	const persist = (next: AgentMode) => {
-		mode = next;
-		pi.appendEntry(CUSTOM_TYPE, { mode: next });
+	const refreshFooter = (ctx: ExtensionContext): void => {
+		if (IS_SUBAGENT || !ctx.hasUI || ctx.mode !== "tui") {
+			stopAnim();
+			return;
+		}
+		if (!boostOn) {
+			stopAnim();
+			ctx.ui.setFooter(undefined);
+			return;
+		}
+		ctx.ui.setFooter((tui: any, theme: any, footerData: any) => {
+			startAnim(tui);
+			const unsub =
+				typeof footerData.onBranchChange === "function"
+					? footerData.onBranchChange(() => tui.requestRender())
+					: undefined;
+			return {
+				dispose: unsub,
+				invalidate() {},
+				render(width: number) {
+					try {
+						return renderBoostFooter(theme, footerData, ctx, width);
+					} catch {
+						return [truncateToWidth(BOOST_TEXT, width)];
+					}
+				},
+			};
+		});
 	};
 
-	const choose = async (ctx: ExtensionContext, title: string): Promise<AgentMode> => {
-		if (IS_SUBAGENT || !ctx.hasUI) return mode ?? "single-agent";
-		const choice = await ctx.ui.select(title, [
-			MODE_LABELS["token-maxing"],
-			MODE_LABELS["single-agent"],
-		]);
-		if (choice === MODE_LABELS["token-maxing"]) return "token-maxing";
-		if (choice === MODE_LABELS["single-agent"]) return "single-agent";
-		// Escape/cancel: keep the current mode. On a brand-new session there is
-		// none yet, so use the safe normal prompt.
-		return mode ?? "single-agent";
-	};
-
-	const apply = (ctx: ExtensionContext, next: AgentMode, notify: boolean) => {
-		const changed = mode !== next;
-		persist(next);
-		updateStatus(ctx, next);
+	const setBoost = (next: boolean, ctx: ExtensionContext, notify: boolean): void => {
+		boostOn = next;
+		pi.appendEntry(CUSTOM_TYPE, { on: next });
+		refreshFooter(ctx);
 		if (notify && ctx.hasUI) {
 			ctx.ui.notify(
-				next === "token-maxing"
-					? "Agent mode: TOKEN MAXING (delegate, review patches, merge)."
-					: "Agent mode: SINGLE AGENT (normal system prompt).",
+				next
+					? "Token maxxing boost ON — the agent delegates general work to subagents."
+					: "Token maxxing boost off — normal single-agent behaviour.",
 				"info",
 			);
 		}
-		return changed;
 	};
 
-	const chooseAndApply = async (ctx: ExtensionContext, title: string) => {
-		const next = await choose(ctx, title);
-		apply(ctx, next, true);
-		return next;
-	};
-
-	pi.on("session_start", async (event: SessionStartEvent, ctx) => {
-		const restored = readPersistedMode(ctx);
-		mode = restored;
-
-		// Ask on startup, on `/new`, and on fork; restore silently on resume and
-		// reload. Startup is also used when pi continues/resumes a session, so
-		// only prompt when the session has no persisted choice.
-		const isNewish = event.reason === "startup" || event.reason === "new" || event.reason === "fork";
-		if (isNewish && (event.reason !== "startup" || !restored)) {
-			await chooseAndApply(ctx, "Agent mode for this session");
-			return;
-		}
-
-		mode ??= "single-agent";
-		updateStatus(ctx, mode);
+	pi.on("session_start", (_event, ctx) => {
+		boostOn = readPersistedBoost(ctx) ?? false;
+		refreshFooter(ctx);
 	});
 
-	pi.on("session_compact", async (_event, ctx) => {
-		// Re-select after compaction: the summary is a natural checkpoint, and
-		// the mode lives in a custom entry that survives the compaction.
-		await chooseAndApply(ctx, "Context compacted — agent mode for the next stretch");
+	pi.on("session_compact", (_event, ctx) => {
+		// Keep the boost across compaction (no re-prompt); re-sync from the
+		// persisted entry with the in-memory value as a fallback.
+		boostOn = readPersistedBoost(ctx) ?? boostOn;
+		refreshFooter(ctx);
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
-		// Follow the active branch: a different branch may have another mode.
-		const restored = readPersistedMode(ctx);
-		mode = restored ?? "single-agent";
-		updateStatus(ctx, mode);
+		boostOn = readPersistedBoost(ctx) ?? false;
+		refreshFooter(ctx);
 	});
 
+	pi.on("session_shutdown", () => {
+		stopAnim();
+	});
+
+	// The footer reads model/thinking live, but nudge a re-render on change.
+	const nudge = () => {
+		if (boostOn) animTui?.requestRender();
+	};
+	pi.on("model_select", nudge);
+	pi.on("thinking_level_select", nudge);
+
 	pi.on("before_agent_start", (event) => {
-		if (IS_SUBAGENT) return undefined;
-		if (mode !== "token-maxing") return undefined;
-		// The preset mentions the tools the session can actually reach: the
-		// codemode rules need codemode, the background-job rule needs bgjobs.
-		const activeTools = pi.getActiveTools();
-		const prompt = buildTokenMaximizingPrompt({
-			codemode: activeTools.includes("codemode"),
-			bgJobs: activeTools.includes("bgjob_start"),
-		});
-		// A structured section, not a forced prompt: the rest of the prompt keeps
-		// pi's section machinery (and the prompt cache) intact.
+		if (IS_SUBAGENT || !boostOn) return undefined;
+		const prompt = buildTokenMaxxingPrompt();
 		const sections = event.systemPromptOptions.sections;
 		if (sections[SECTION_NAME] === prompt) return undefined;
 		sections[SECTION_NAME] = prompt;
 		return undefined;
 	});
 
-	pi.registerCommand("mode", {
-		description:
-			"Select the system-prompt mode. /mode (picker), /mode token-maxing, /mode single-agent, /mode status.",
-		handler: async (args, ctx) => {
-			const arg = (args ?? "").trim().toLowerCase();
-			if (!arg || arg === "pick" || arg === "select") {
-				await chooseAndApply(ctx, "Agent mode");
-				return;
-			}
-			if (arg === "status" || arg === "show") {
-				ctx.ui.notify(
-					`Agent mode: ${mode ?? "unset (single-agent default)"}. ` +
-						"Use /mode token-maxing or /mode single-agent to change.",
-					"info",
-				);
-				return;
-			}
-			if (["token-maxing", "tokenmax", "token", "max", "tm"].includes(arg)) {
-				apply(ctx, "token-maxing", true);
-				return;
-			}
-			if (["single-agent", "single", "agent", "normal", "off", "sa"].includes(arg)) {
-				apply(ctx, "single-agent", true);
-				return;
-			}
-			ctx.ui.notify("Usage: /mode [token-maxing|single-agent|status]", "warning");
-		},
+	const handler = async (args: string, ctx: ExtensionContext) => {
+		const arg = (args ?? "").trim().toLowerCase();
+		if (!arg) {
+			setBoost(!boostOn, ctx, true);
+			return;
+		}
+		if (["on", "enable", "start"].includes(arg)) {
+			setBoost(true, ctx, true);
+			return;
+		}
+		if (["off", "disable", "stop"].includes(arg)) {
+			setBoost(false, ctx, true);
+			return;
+		}
+		if (["status", "show"].includes(arg)) {
+			if (ctx.hasUI) ctx.ui.notify(`Token maxxing boost: ${boostOn ? "ON" : "off"}.`, "info");
+			return;
+		}
+		if (ctx.hasUI) ctx.ui.notify("Usage: /tokenmaxxing [on|off|status]", "warning");
+	};
+
+	pi.registerCommand("tokenmaxxing", {
+		description: "Toggle the token maxxing boost (delegate to subagents). /tokenmaxxing [on|off|status].",
+		handler,
 	});
 }

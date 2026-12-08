@@ -6,9 +6,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { withFileMutationQueue, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { PREFILL_MAX_FILE_CHARS, PREFILL_MAX_TOTAL_CHARS } from "./constants.ts";
-import { backendOf } from "./models.ts";
 import { recordLabel } from "./records.ts";
 import { sessionFileForRecord } from "./state.ts";
 import type { SubagentRecord } from "./types.ts";
@@ -78,54 +77,6 @@ export function getPiInvocation(args: string[]): { command: string; args: string
 	return { command: "pi", args };
 }
 
-/** Directory for the shared TASK.md board of this main session. */
-export function currentTaskBase(ctx: ExtensionContext | undefined): string {
-	if (process.env.PI_TASK_BASE) return process.env.PI_TASK_BASE;
-	const dir = process.env.PI_TASK_DIR || "/tmp";
-	let sessionId = "session";
-	try {
-		sessionId = ctx?.sessionManager.getSessionId() ?? "session";
-	} catch {
-		// Session manager unavailable: fall back to a shared base.
-	}
-	const safe = sessionId.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "session";
-	return path.join(dir, safe);
-}
-
-/**
- * The task base a child should use. All subagents in one main session share the
- * same logical TASK.md board.
- */
-export function childTaskBase(ctx: ExtensionContext | undefined, _childId: string): string {
-	return currentTaskBase(ctx);
-}
-
-/**
- * First-turn preamble for an opencode subagent. opencode keeps its own system
- * prompt and the ACP protocol has no "append system prompt" hook, so the
- * subagent framing, working directory, and edit scope are prepended to the
- * first user message instead. Later turns reuse the same opencode session, so
- * the preamble stays in its history and is not repeated.
- */
-export function buildOpencodeFirstPrompt(rec: SubagentRecord, userText: string): string {
-	const sections: string[] = [rec.systemPrompt];
-	const context: string[] = [`Working directory: ${rec.cwd}`];
-	if (rec.scope && rec.scope.length > 0) {
-		context.push(
-			`Edit scope: only create or modify files under ${rec.scope.join(", ")}. Reads are unrestricted. ` +
-				`If the task seems to require writing elsewhere, say so instead of doing it.`,
-		);
-	}
-	if (rec.tools) {
-		context.push(
-			`Preferred tools from the user's configuration: ${rec.tools}. Use the equivalent OpenCode tool if a name differs.`,
-		);
-	}
-	sections.push(`[subagent context]\n${context.join("\n")}`);
-	sections.push(userText);
-	return sections.filter((s) => s && s.trim()).join("\n\n");
-}
-
 /** The message pushed to the main agent when a subagent finishes (or fails). */
 export function buildCompletionText(rec: SubagentRecord): string {
 	const output = rec.lastOutput.trim() || "(no output)";
@@ -147,15 +98,10 @@ export function buildCompletionText(rec: SubagentRecord): string {
 export function buildResumePrompt(rec: SubagentRecord): string {
 	const sessionPath = rec.sessionPath ?? sessionFileForRecord(rec);
 	let hasSession = false;
-	if (backendOf(rec) === "opencode") {
-		// The opencode session lives in opencode's own store and is reloaded by id.
-		hasSession = !!rec.opencodeSessionId;
-	} else {
-		try {
-			hasSession = !!sessionPath && fs.existsSync(sessionPath);
-		} catch {
-			// Treat an unreadable session file as missing.
-		}
+	try {
+		hasSession = !!sessionPath && fs.existsSync(sessionPath);
+	} catch {
+		// Treat an unreadable session file as missing.
 	}
 	if (!hasSession && (rec.task || rec.activeTask)) {
 		return `[auto-resume] ${rec.task ?? rec.activeTask}`;

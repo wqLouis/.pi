@@ -16,7 +16,7 @@ let currentMainSessionFile: string | undefined;
 let extensionDisposed = false;
 
 /**
- * Streamed output per record id (opencode ACP text chunks; pi accumulated text).
+ * Streamed output per record id (accumulated pi text).
  * In-memory only: the viewer falls back to the record's lastOutput when a
  * subagent ran in a previous process.
  */
