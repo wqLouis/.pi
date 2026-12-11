@@ -17,6 +17,7 @@ const SETUP_NOTIFY_LINES = 12;
 const LAUNCH_PROBE_TIMEOUT_MS = 45_000;
 const BROWSER_DIR = path.join(homedir(), ".pi", "agent", "browser");
 const STATE_FILE = path.join(BROWSER_DIR, "daemon.json");
+const MODE_FILE = path.join(BROWSER_DIR, "mode.json");
 const DAEMON_FILE =
 	process.env.PI_BROWSER_DAEMON_FILE ??
 	path.join(path.dirname(new URL(import.meta.url).pathname), "browser-server.mjs");
@@ -144,6 +145,25 @@ function readDaemon(): DaemonInfo | undefined {
 	return undefined;
 }
 
+/** Whether the user last chose a visible (headed) browser. */
+function readHeadedPref(): boolean {
+	try {
+		const data = JSON.parse(fs.readFileSync(MODE_FILE, "utf-8"));
+		return data?.headed === true;
+	} catch {
+		return false;
+	}
+}
+
+function writeHeadedPref(headed: boolean): void {
+	try {
+		fs.mkdirSync(BROWSER_DIR, { recursive: true });
+		fs.writeFileSync(MODE_FILE, JSON.stringify({ headed }, null, 2) + "\n");
+	} catch {
+		// Persistence is best-effort; the daemon call still applies for this session.
+	}
+}
+
 async function ping(info: DaemonInfo): Promise<boolean> {
 	try {
 		const ctrl = new AbortController();
@@ -177,7 +197,18 @@ async function ensureDaemon(): Promise<{ base: string; token: string }> {
 	const token = randomBytes(16).toString("hex");
 	const child = spawn(
 		process.execPath,
-		[DAEMON_FILE, "--port", "0", "--token", token, "--state", STATE_FILE, "--owner-pid", String(MAIN_PID)],
+		[
+			DAEMON_FILE,
+			"--port",
+			"0",
+			"--token",
+			token,
+			"--state",
+			STATE_FILE,
+			"--owner-pid",
+			String(MAIN_PID),
+			...(readHeadedPref() ? ["--headed"] : []),
+		],
 		{
 		stdio: "ignore",
 		detached: true,
@@ -333,7 +364,7 @@ async function runPlaywrightSetup(ctx: ExtensionCommandContext, force: boolean) 
 		await finish(
 			true,
 			"playwright + chromium are already installed and ready to use.\n\n" +
-				"Use the browser_* tools (browser_open, browser_click, browser_type, browser_content, browser_eval, browser_screenshot, browser_status, browser_close).\n\n" +
+				"Use the browser_* tools (browser_open, browser_eval, browser_close).\n\n" +
 				"Run `/browser-setup force` to reinstall anyway.",
 		);
 		return;
@@ -403,13 +434,12 @@ async function runPlaywrightSetup(ctx: ExtensionCommandContext, force: boolean) 
 		await daemonRequest("/close", {}, 5000).catch(() => {});
 		await finish(
 			true,
-			"playwright + chromium installed and verified (headless browser launches).\n\n" +
+			"playwright + chromium installed and verified (browser launches).\n\n" +
 				"Browser tools now available:\n" +
-				"- browser_open, browser_click, browser_type, browser_content\n" +
-				"- browser_eval, browser_screenshot, browser_status, browser_close\n\n" +
+				"- browser_open, browser_eval, browser_close\n\n" +
 				"- The main agent can call them directly.\n" +
 				"- Subagents can drive the browser too — each agent is bound to one browser; it is never started twice.\n" +
-				`- Screenshots are saved to ${path.join(homedir(), ".pi", "agent", "browser", "shots")}.`,
+				"- Run `/browser headed` to watch the browser in a visible Chromium window.",
 		);
 	} catch (error) {
 		await finish(
@@ -460,6 +490,59 @@ export default function (pi: ExtensionAPI) {
 		handler: setupHandler,
 	});
 
+	const browserCommandHandler = async (args: string | undefined, ctx: ExtensionCommandContext) => {
+		const arg = (args ?? "").trim().toLowerCase();
+		if (arg === "" || arg === "status") {
+			try {
+				const data = await daemonRequest("/status", {});
+				ctx.ui.notify(
+					`Browser mode: ${data.mode === "headed" ? "headed (visible window)" : "headless"}`,
+					"info",
+				);
+			} catch (error) {
+				ctx.ui.notify(
+					`Browser status: ${error instanceof Error ? error.message : String(error)}`,
+					"error",
+				);
+			}
+			return;
+		}
+		if (arg !== "headed" && arg !== "headless") {
+			ctx.ui.notify("Usage: /browser headed|headless — /browser shows the current mode.", "error");
+			return;
+		}
+		const headed = arg === "headed";
+		writeHeadedPref(headed);
+		try {
+			await daemonRequest("/mode", { mode: arg });
+			if (headed) {
+				// Open a blank page so the visible window appears right away.
+				await daemonRequest("/open", { url: "about:blank" }, LAUNCH_PROBE_TIMEOUT_MS);
+				ctx.ui.notify("Browser mode: headed — a visible Chromium window is open (about:blank).", "info");
+			} else {
+				ctx.ui.notify(
+					"Browser mode: headless — open browsers were closed; the next browser call runs headless.",
+					"info",
+				);
+			}
+		} catch (error) {
+			// A headed launch fails without a display (common on headless Linux).
+			writeHeadedPref(false);
+			ctx.ui.notify(
+				`Could not switch to ${arg}: ${error instanceof Error ? error.message : String(error)}` +
+					(process.platform === "linux" && headed
+						? " — a display (X11/Wayland) is required for a visible window."
+						: ""),
+				"error",
+			);
+		}
+	};
+	pi.registerCommand("browser", {
+		description:
+			"Browser display mode: /browser headed|headless — headed runs a visible Chromium window; /browser shows the current mode.",
+		handler: browserCommandHandler,
+	});
+
 	const requireText = (params: Record<string, unknown>, name: string): string | undefined => {
 		const v = params[name];
 		return typeof v === "string" && v.trim() ? v.trim() : undefined;
@@ -469,7 +552,7 @@ export default function (pi: ExtensionAPI) {
 		name: "browser_open",
 		label: "Browser Open",
 		description:
-			"Open a URL in this agent's browser (headless Chromium) and wait for the page to load. Returns the final URL and page title. Each agent is bound to exactly one browser: if one is already open, the URL simply loads in its existing page — a second browser is never started. The browser persists across turns, so later browser_eval calls act on the same page. If the browser isn't set up yet, the user can run /browser-setup.",
+			"Open a URL in this agent's browser (Chromium, headless by default; /browser headed shows a visible window) and wait for the page to load. Returns the final URL and page title. Each agent is bound to exactly one browser: if one is already open, the URL simply loads in its existing page — a second browser is never started. The browser persists across turns, so later browser_eval calls act on the same page. If the browser isn't set up yet, the user can run /browser-setup.",
 		promptSnippet: "Open a web page in the browser",
 		parameters: Type.Object({
 			url: Type.String({ description: "The URL to open (http(s):// or file://)" }),

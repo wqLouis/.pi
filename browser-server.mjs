@@ -21,6 +21,8 @@ const statePath = getArg("--state") ?? path.join(process.env.HOME ?? ".", ".pi",
  */
 const ownerPid = Number(getArg("--owner-pid") ?? process.env.PI_MAIN_PID ?? process.ppid);
 const OWNER_CHECK_INTERVAL_MS = 4000;
+/** Start with a visible window instead of headless (the /mode route can switch later). */
+let headless = !args.includes("--headed");
 
 
 const sessions = new Map();
@@ -72,7 +74,7 @@ async function getPage(session) {
 		if (s && s.page && !s.page.isClosed()) return s.page;
 		if (!s || !s.browser || !s.browser.isConnected()) {
 			const module = await getPlaywright();
-			const browser = await module.chromium.launch({ headless: true });
+			const browser = await module.chromium.launch({ headless });
 			const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
 			s = { browser, context, page: null };
 			sessions.set(session, s);
@@ -132,7 +134,7 @@ const server = http.createServer(async (req, res) => {
 	try {
 		switch (route) {
 			case "/status": {
-				const info = { ok: true, sessions: [...sessions.keys()] };
+				const info = { ok: true, mode: headless ? "headless" : "headed", sessions: [...sessions.keys()] };
 				const s = sessions.get(session);
 				if (s && s.page && !s.page.isClosed()) {
 					try {
@@ -156,6 +158,18 @@ const server = http.createServer(async (req, res) => {
 				const result = await page.evaluate(body.script);
 				const text = typeof result === "string" ? result : JSON.stringify(result ?? null);
 				return send(res, 200, { ok: true, result: text.slice(0, MAX_EVAL_RESULT_CHARS) });
+			}
+			case "/mode": {
+				if (body.mode !== "headed" && body.mode !== "headless") {
+					return send(res, 400, { error: "mode must be 'headed' or 'headless'" });
+				}
+				const next = body.mode === "headless";
+				if (next !== headless) {
+					headless = next;
+					// Restart every open browser so the new display mode takes effect.
+					for (const key of [...sessions.keys()]) await closeSession(key);
+				}
+				return send(res, 200, { ok: true, mode: headless ? "headless" : "headed" });
 			}
 			case "/close":
 				await closeSession(session);
