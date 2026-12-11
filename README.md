@@ -18,7 +18,7 @@ playwright + chromium: run `/browser-setup` in pi, or
 
 ## Extensions
 
-Twelve extensions, loaded from `~/.pi/agent/extensions/`:
+Eleven extensions, loaded from `~/.pi/agent/extensions/`:
 
 1. **subagent** — spawn, steer, and scope background subagents.
 2. **bash-timeout** — every `bash` call gets a default timeout; commands can't hang the agent.
@@ -28,10 +28,9 @@ Twelve extensions, loaded from `~/.pi/agent/extensions/`:
 6. **system-prompt-view** — `/system` shows the live system prompt + approximate token count.
 7. **question** — the agent asks the user a question (choices + free text) and waits for the answer.
 8. **pi-docs-section** — pi's `<docs>` prompt section only when working under a `.pi` path.
-9. **tool-loadout** — the user picks the allowed tools at session start; `/tools` changes it.
-10. **tool-permission** — replaces `tool_search`: loading or calling unselected tools asks the user first.
-11. **prompt-rules** — standing instructions in the system prompt (currently: prefer `rg` over `grep`).
-12. **tps-footer** — the footer shows the session's average response throughput, e.g. `avg 43.7 t/s`.
+9. **tool-loadout** — the user picks the allowed tools at session start; `/tools` changes it (pi's built-in `tool_search` is among the selectable units).
+10. **prompt-rules** — keeps the `<rules>` section lean: strips redundant built-in guideline bullets (bash PI_* hint, codemode batching); standing-rules list is currently empty.
+11. **tps-footer** — the footer shows the session's average response throughput, e.g. `avg 43.7 t/s`.
 
 ## 1. subagent
 
@@ -130,27 +129,21 @@ under a `.pi` path (`auto` is the default). `/pi-docs` shows status;
 (env override: `PI_DOCS_SECTION`). The transform runs in `context_with_system`,
 so pi's transcript sections and the prompt cache stay intact. Other extensions
 contribute structured parts instead of forcing a whole prompt: `agent-mode`
-adds a `token_maxxing` section, `prompt-rules` adds `<rules>` bullets.
+adds a `token_maxxing` section, `prompt-rules` adjusts the `<rules>` bullets.
 
-## 8. tool-permission
+## 8. prompt-rules
 
-Registers `tool_search`, **replacing pi's built-in** one (disable the built-in
-with `"extensions": ["-builtin:tool-search"]` in settings). Discovery is the
-same — find tools the session does not have — but loading goes through the
-user: tools the session can already reach are reported without asking, every
-other match triggers a confirmation, and `tool_call` handlers gate calls to
-tools outside the selected list. Outside the TUI (print/rpc, subagents) there
-is no one to ask, so matches load automatically.
+Keeps the system prompt's `<rules>` section lean. In `before_agent_start` it
+mutates the mutable `systemPromptOptions`, so pi's section machinery and the
+prompt cache keep working:
 
-## 9. prompt-rules
+- **Strips built-in noise** — guideline bullets removed from the rules
+  (`STRIP_GUIDELINES`): the bash tool's PI_* hint, and codemode's batching
+  line — the latter is already covered by the `<codemode>` section.
+- **Standing rules** — small custom rules can be appended to `<rules>`
+  through `promptGuidelines` (`RULES` list, currently empty).
 
-Appends short standing rules to the system prompt's `<rules>` section through
-`before_agent_start` + `systemPromptOptions.promptGuidelines`, so pi's section
-machinery and the prompt cache keep working. Currently one rule: prefer `rg`
-(ripgrep) over `grep` for searching file contents. Add more to the `RULES`
-list in the file.
-
-## 10. tps-footer
+## 9. tps-footer
 
 Replaces the footer with an equivalent one appending the session's average
 response throughput (total output tokens / total response duration, from
